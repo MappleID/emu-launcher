@@ -7,8 +7,6 @@
   const TABS = ['all', 'gba', 'ds', 'switch'];
   const SYSTEM_NAMES = { gba: 'Game Boy Advance', ds: 'Nintendo DS', switch: 'Switch' };
   const SHORT_NAMES = { all: 'All', gba: 'GBA', ds: 'DS', switch: 'Switch' };
-  // Width / height, used until real art has loaded.
-  const DEFAULT_RATIOS = { gba: 1, ds: 1.1, switch: 0.62 };
 
   const scroller = $('scroller');
   const search = $('search');
@@ -18,11 +16,11 @@
   let settings = { rom_dirs: [], emulators: {}, theme: 'dark', accent: '#4f8cff', cover_size: 170 };
   let loaded = false;
   let loadError = '';
+  let draftLook = null;              // appearance being tried in the themes window
   let tab = 'all';
   let selected = null;               // key "section:id"
   const running = new Map();         // id -> { state: 'launching' | 'running' }
   const coverRevision = new Map();   // id -> number, busts the image cache
-  const ratios = new Map();          // cover path -> { system, ratio }
 
   // ---------- Library data ----------
 
@@ -45,7 +43,7 @@
     settings = Object.assign({}, settings, library.settings);
     loaded = true;
     loadError = '';
-    if (!$('settings-dialog').open) applyAppearance(settings);
+    if (!draftLook) applyAppearance(settings);
     render();
   }
 
@@ -88,63 +86,7 @@
 
   // ---------- Appearance ----------
 
-  const THEMES = window.THEMES;
-
-  // Saved as "style:palette". The older "dark" and "light" values still work.
-  function parseTheme(value) {
-    let [style, palette] = String(value).split(':');
-    if (!Object.hasOwn(THEMES, style)) [style, palette] = ['clean', value === 'light' ? 'daylight' : 'midnight'];
-    if (!Object.hasOwn(THEMES[style].palettes, palette)) palette = Object.keys(THEMES[style].palettes)[0];
-    return { style, palette, colors: THEMES[style].palettes[palette] };
-  }
-
-  function applyAppearance(s) {
-    const root = document.documentElement;
-    const { style, colors } = parseTheme(s.theme);
-    root.dataset.style = style;
-    root.dataset.theme = colors.dark ? 'dark' : 'light';
-    Object.entries(colors.vars).forEach(([name, value]) => root.style.setProperty(`--${name}`, value));
-    const accent = /^#[0-9a-f]{6}$/i.test(s.accent) ? s.accent : colors.accent;
-    const [r, g, b] = [1, 3, 5].map(i => parseInt(accent.slice(i, i + 2), 16));
-    root.style.setProperty('--accent', accent);
-    root.style.setProperty('--accent-text', (r * 299 + g * 587 + b * 114) / 1000 > 150 ? '#10131a' : '#fff');
-    root.style.setProperty('--cover', `${clampSize(s.cover_size)}px`);
-  }
-
-  function choice(name, value, label, checked, swatch) {
-    const wrapper = element('label');
-    const input = element('input');
-    Object.assign(input, { type: 'radio', name, value, checked });
-    const chip = element('span');
-    if (swatch) swatch.forEach(color => { const dot = element('i'); dot.style.background = color; chip.append(dot); });
-    chip.append(label);
-    wrapper.append(input, chip);
-    return wrapper;
-  }
-
-  function fillPalettes(style, current) {
-    $('palettes').replaceChildren(...Object.entries(THEMES[style].palettes).map(([key, p]) =>
-      choice('palette', key, p.label, key === current, [p.vars.bg, p.accent])));
-  }
-
-  function fillThemePicker(value) {
-    const { style, palette } = parseTheme(value);
-    $('styles').replaceChildren(...Object.entries(THEMES).map(([key, t]) => choice('style', key, t.label, key === style)));
-    fillPalettes(style, palette);
-  }
-
-  const clampSize = n => Math.min(300, Math.max(110, Number(n) || 170));
-
-  function ratioFor(system) {
-    const values = [...ratios.values()].filter(r => r.system === system).map(r => r.ratio).sort((a, b) => a - b);
-    return values.length ? values[Math.floor(values.length / 2)] : DEFAULT_RATIOS[system];
-  }
-
-  const applyRatio = () => {
-    const ratio = tab === 'all' ? 1 : ratioFor(tab);
-    grids.recent.style.setProperty('--ratio', ratio);
-    grids.main.style.setProperty('--ratio', ratio);
-  };
+  const { applyAppearance, clampSize } = window.LOOK;
 
   // ---------- Rendering ----------
 
@@ -195,13 +137,7 @@
     image.decoding = 'async';
     image.draggable = false;
     image.addEventListener('load', () => {
-      // Size the box from the art itself so it is as large as the cell allows.
-      const ratio = image.naturalWidth / image.naturalHeight || 1;
-      image.style.width = `min(100cqw, calc(100cqh * ${ratio}))`;
-      image.style.height = 'auto';
       image.classList.remove('loading');
-      ratios.set(game.cover, { system: game.system, ratio });
-      applyRatio();
     });
     image.addEventListener('error', () => image.remove());
     const revision = coverRevision.get(game.id);
@@ -236,7 +172,11 @@
 
   function recentGames() {
     if (tab !== 'all' || search.value.trim()) return [];
-    const columns = Math.max(1, Math.floor((scroller.clientWidth - 40 + 18) / (clampSize(currentSettings().cover_size) + 18)));
+    // Padding and gap differ between styles.
+    const box = getComputedStyle(scroller);
+    const gap = parseFloat(getComputedStyle(grids.recent).columnGap) || 18;
+    const width = scroller.clientWidth - parseFloat(box.paddingLeft) - parseFloat(box.paddingRight);
+    const columns = Math.max(1, Math.floor((width + gap) / (clampSize(currentSettings().cover_size) + gap)));
     return games.filter(g => g.last_played).sort((a, b) => b.last_played - a.last_played).slice(0, Math.min(6, columns));
   }
 
@@ -258,7 +198,6 @@
 
     const list = visibleGames();
     const recent = recentGames();
-    applyRatio();
     fillGrid('recent', recent);
     fillGrid('main', list);
     $('recent-section').hidden = !recent.length;
@@ -523,7 +462,6 @@
 
   const settingsDialog = $('settings-dialog');
   const emulatorInputs = [...document.querySelectorAll('[data-emulator]')];
-  let draftLook = null;
   const currentSettings = () => draftLook || settings;
 
   function addDirRow(path = '') {
@@ -542,42 +480,35 @@
     return input;
   }
 
+  // Opening the themes window closes the panel without losing what was typed in it.
+  let keepForm = false;
+
   function openSettings() {
     if (settingsDialog.open) return;
+    if (keepForm) {
+      keepForm = false;
+      settingsDialog.showModal();
+      $('customize').focus();
+      return;
+    }
     $('rom-dirs').replaceChildren();
     (settings.rom_dirs?.length ? settings.rom_dirs : ['']).forEach(addDirRow);
     emulatorInputs.forEach(i => { i.value = settings.emulators?.[i.dataset.emulator] || ''; });
-    fillThemePicker(settings.theme);
-    $('accent').value = /^#[0-9a-f]{6}$/i.test(settings.accent) ? settings.accent : parseTheme(settings.theme).colors.accent;
-    $('cover-size').value = clampSize(settings.cover_size);
-    $('cover-size-value').textContent = `${$('cover-size').value} px`;
     $('settings-error').textContent = '';
     $('settings-save').disabled = false;
     settingsDialog.showModal();
     $('rom-dirs').querySelector('input').focus();
   }
 
-  const readLook = () => ({
-    theme: `${settingsDialog.querySelector('[name="style"]:checked').value}:${settingsDialog.querySelector('[name="palette"]:checked').value}`,
-    accent: $('accent').value,
-    cover_size: Number($('cover-size').value),
-  });
-
-  // Live preview of appearance; Cancel restores the saved values.
-  function preview(event) {
-    if (!event.target.matches('[name="style"], [name="palette"], #accent, #cover-size')) return;
-    // A new style or colour set brings its own accent; the picker can still override it.
-    const style = settingsDialog.querySelector('[name="style"]:checked').value;
-    if (event.target.name === 'style') fillPalettes(style, Object.keys(THEMES[style].palettes)[0]);
-    if (event.target.name === 'style' || event.target.name === 'palette') {
-      $('accent').value = THEMES[style].palettes[settingsDialog.querySelector('[name="palette"]:checked').value].accent;
+  $('customize').addEventListener('click', async () => {
+    try {
+      await invoke('open_themes');
+      keepForm = true;
+      settingsDialog.close();
+    } catch (e) {
+      $('settings-error').textContent = String(e);
     }
-    draftLook = readLook();
-    $('cover-size-value').textContent = `${draftLook.cover_size} px`;
-    applyAppearance(draftLook);
-    render();
-  }
-  $('settings-form').addEventListener('input', preview);
+  });
 
   $('add-dir').addEventListener('click', () => addDirRow().focus());
 
@@ -591,7 +522,7 @@
       if (path) emulators[input.dataset.emulator] = path;
       else delete emulators[input.dataset.emulator];
     });
-    const next = Object.assign({}, settings, readLook(), {
+    const next = Object.assign({}, settings, {
       rom_dirs: [...$('rom-dirs').querySelectorAll('input')].map(i => clean(i.value)).filter(Boolean),
       emulators,
     });
@@ -600,7 +531,6 @@
     $('settings-error').textContent = '';
     try {
       const library = await libraryCommand('save_settings', { settings: next });
-      draftLook = null;
       settingsDialog.close();
       if (library.games.some(g => !before.has(g.id))) fetchCovers();
     } catch (e) {
@@ -610,15 +540,6 @@
       $('settings-save').disabled = false;
     }
   });
-  function revertPreview() {
-    draftLook = null;
-    applyAppearance(settings);
-    render();
-  }
-  // Revert straight away on Cancel; the close event (also Esc) arrives a frame later.
-  $('settings-cancel').addEventListener('click', () => { settingsDialog.close(); revertPreview(); });
-  settingsDialog.addEventListener('close', revertPreview);
-
   // ---------- Input ----------
 
   scroller.addEventListener('click', event => {
@@ -756,6 +677,16 @@
     await backend.event.listen('cover-updated', ({ payload }) => {
       coverRevision.set(payload.id, (coverRevision.get(payload.id) || 0) + 1);
       refreshSoon();
+    });
+    await backend.event.listen('look-preview', ({ payload }) => {
+      draftLook = payload;
+      applyAppearance(payload);
+      render();
+    });
+    // Saved or not, what is stored is now the truth.
+    await backend.event.listen('themes-closed', () => {
+      draftLook = null;
+      libraryCommand('get_library').catch(e => toast(String(e)));
     });
   }
 

@@ -82,6 +82,10 @@
     <h2 id="settings-heading">Settings</h2>
     <div class="panel-body" tabindex="-1">
       <fieldset>
+        <legend>Appearance</legend>
+        <button type="button" class="btn" id="customize">Customize themes</button>
+      </fieldset>
+      <fieldset>
         <legend>ROM folders</legend>
         <div id="rom-dirs"></div>
         <button type="button" class="btn small" id="add-dir">Add folder</button>
@@ -98,15 +102,6 @@
           <input type="text" data-emulator="switch" placeholder="Full path to Ryujinx.exe (Ryubing)" spellcheck="false">
         </label>
       </fieldset>
-      <fieldset>
-        <legend>Appearance</legend>
-        <div class="picker" id="styles" role="radiogroup" aria-label="Style"></div>
-        <div class="picker" id="palettes" role="radiogroup" aria-label="Colours"></div>
-        <label class="row">Accent colour<input type="color" id="accent"></label>
-        <label class="row">Cover size
-          <span class="range"><input type="range" id="cover-size" min="110" max="300" step="10"><output id="cover-size-value"></output></span>
-        </label>
-      </fieldset>
     </div>
     <p class="form-error" id="settings-error" role="alert"></p>
     <div class="actions">
@@ -120,6 +115,7 @@
 
 <script src="mock.js"></script>
 <script src="themes.js"></script>
+<script src="appearance.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

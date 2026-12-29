@@ -32,7 +32,32 @@
   const copy = () => JSON.parse(JSON.stringify(library));
   const find = id => library.games.find(g => g.id === id);
 
+  // The themes window is a popup here; the two pages talk with postMessage.
+  let popup = null;
+  const send = (target, name, payload) => target?.postMessage({ mock: name, payload }, '*');
+  addEventListener('message', ({ source, data }) => {
+    if (!data?.mock || (source !== popup && source !== window.opener)) return;
+    if (data.mock === 'save_look') Object.assign(library.settings, data.payload);
+    else emit(data.mock, data.payload);
+  });
+  const passed = new URLSearchParams(location.search).get('look');
+  if (passed) Object.assign(library.settings, JSON.parse(passed));
+
   const commands = {
+    open_themes: () => {
+      if (popup && !popup.closed) return popup.focus();
+      const { theme, accent, cover_size } = library.settings;
+      const look = encodeURIComponent(JSON.stringify({ theme, accent, cover_size }));
+      popup = window.open(`themes.html?look=${look}`, 'themes', 'width=440,height=700');
+      if (!popup) throw 'The browser blocked the themes window.';
+      const watch = setInterval(() => {
+        if (!popup.closed) return;
+        clearInterval(watch);
+        emit('themes-closed');
+      }, 200);
+    },
+    save_look: ({ look }) => { Object.assign(library.settings, look); send(window.opener, 'save_look', look); },
+    close_themes: () => window.close(),
     get_library: copy,
     rescan: copy,
     fetch_covers: () => null,
@@ -58,6 +83,7 @@
       convertFileSrc: path => path,
     },
     event: {
+      emit: (name, payload) => Promise.resolve(send(window.opener, name, payload)),
       listen: (name, fn) => { (handlers[name] ||= []).push(fn); return Promise.resolve(() => {}); },
     },
   };

@@ -42,7 +42,7 @@ pub struct Settings {
     pub rom_dirs: Vec<String>,
     /// System id -> emulator exe path.
     pub emulators: BTreeMap<String, String>,
-    /// "dark" or "light".
+    /// "style:colours:mode", see ui/themes.js. "dark" and "light" still work.
     pub theme: String,
     /// CSS hex colour.
     pub accent: String,
@@ -54,6 +54,14 @@ impl Default for Settings {
     fn default() -> Self {
         Settings { rom_dirs: vec![], emulators: BTreeMap::new(), theme: "dark".into(), accent: "#4f8cff".into(), cover_size: 170 }
     }
+}
+
+/// The appearance part of `Settings`, saved on its own by the themes window.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Look {
+    pub theme: String,
+    pub accent: String,
+    pub cover_size: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]

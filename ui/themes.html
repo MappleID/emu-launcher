@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Customize themes</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="themes.css">
+</head>
+<body class="themes">
+<form id="look-form" novalidate>
+  <div class="theme-body">
+    <div class="segmented mode" role="radiogroup" aria-label="Light or dark">
+      <label><input type="radio" name="mode" value="light"><span><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg>Light</span></label>
+      <label><input type="radio" name="mode" value="dark"><span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg>Dark</span></label>
+    </div>
+    <h3>Style</h3>
+    <div class="picker" id="styles" role="radiogroup" aria-label="Style"></div>
+    <h3>Colours</h3>
+    <div class="picker" id="palettes" role="radiogroup" aria-label="Colours"></div>
+    <label class="row">Accent colour<input type="color" id="accent"></label>
+    <label class="row">Cover size
+      <span class="range"><input type="range" id="cover-size" min="110" max="300" step="10"><output id="cover-size-value"></output></span>
+    </label>
+  </div>
+  <p class="form-error" id="look-error" role="alert"></p>
+  <div class="actions">
+    <button type="button" class="btn" id="look-cancel">Cancel</button>
+    <button type="submit" class="btn primary" id="look-save" disabled>Save</button>
+  </div>
+</form>
+
+<script src="mock.js"></script>
+<script src="themes.js"></script>
+<script src="appearance.js"></script>
+<script src="themes-window.js"></script>
+</body>
+</html>
