@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emu Launcher</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="themes.css">
+</head>
+<body>
+<header class="topbar">
+  <nav class="tabs" id="tabs" aria-label="Systems">
+    <button type="button" class="tab" data-tab="all" title="Ctrl+1">All<span class="count"></span></button>
+    <button type="button" class="tab" data-tab="gba" title="Ctrl+2">GBA<span class="count"></span></button>
+    <button type="button" class="tab" data-tab="ds" title="Ctrl+3">DS<span class="count"></span></button>
+    <button type="button" class="tab" data-tab="switch" title="Ctrl+4">Switch<span class="count"></span></button>
+  </nav>
+  <div class="tools">
+    <div class="search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="search" type="text" placeholder="Search games" aria-label="Search games" autocomplete="off" spellcheck="false">
+      <button type="button" id="search-clear" class="clear" aria-label="Clear search" hidden>&times;</button>
+    </div>
+    <button type="button" id="rescan" class="icon-btn" title="Rescan folders" aria-label="Rescan folders">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 4v7h-7"/></svg>
+    </button>
+    <button type="button" id="open-settings" class="icon-btn" title="Settings" aria-label="Settings">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="scroller">
+  <p class="notice" id="notice" hidden></p>
+  <section id="recent-section" hidden>
+    <h2>Recently played</h2>
+    <div class="grid" id="recent-grid"></div>
+  </section>
+  <section id="main-section" hidden>
+    <h2 id="main-heading">All games</h2>
+    <div class="grid" id="main-grid"></div>
+  </section>
+  <div class="empty" id="empty">
+    <h2 id="empty-title">Loading your library</h2>
+    <p id="empty-text"></p>
+    <button type="button" class="btn primary" id="empty-action" hidden></button>
+  </div>
+</main>
+
+<footer class="statusbar">
+  <div class="info" id="info">
+    <strong id="info-title"></strong>
+    <span id="info-meta"></span>
+  </div>
+  <span class="hints"><kbd>Enter</kbd> Play <kbd>F2</kbd> Rename</span>
+  <button type="button" class="btn primary" id="play" hidden>Play</button>
+</footer>
+
+<div class="menu-layer" id="menu-layer" hidden>
+  <div class="menu" id="menu" role="menu">
+    <button type="button" role="menuitem" data-action="rename">Rename</button>
+    <button type="button" role="menuitem" data-action="set-cover">Change cover</button>
+    <button type="button" role="menuitem" data-action="reset-cover">Reset cover</button>
+  </div>
+</div>
+
+<dialog id="rename-dialog" class="modal" aria-labelledby="rename-heading">
+  <form id="rename-form" novalidate>
+    <h2 id="rename-heading">Rename game</h2>
+    <p class="sub" id="rename-file"></p>
+    <input type="text" id="rename-input" aria-label="Title" autocomplete="off" spellcheck="false">
+    <p class="form-error" id="rename-error" role="alert"></p>
+    <div class="actions">
+      <button type="button" class="btn" id="rename-cancel">Cancel</button>
+      <button type="submit" class="btn primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="settings-dialog" class="panel" aria-labelledby="settings-heading">
+  <form id="settings-form" novalidate>
+    <h2 id="settings-heading">Settings</h2>
+    <div class="panel-body" tabindex="-1">
+      <fieldset>
+        <legend>ROM folders</legend>
+        <div id="rom-dirs"></div>
+        <button type="button" class="btn small" id="add-dir">Add folder</button>
+      </fieldset>
+      <fieldset>
+        <legend>Emulators</legend>
+        <label class="field">Game Boy Advance
+          <input type="text" data-emulator="gba" placeholder="Full path to mGBA.exe" spellcheck="false">
+        </label>
+        <label class="field">Nintendo DS
+          <input type="text" data-emulator="ds" placeholder="Full path to melonDS.exe" spellcheck="false">
+        </label>
+        <label class="field">Switch
+          <input type="text" data-emulator="switch" placeholder="Full path to Ryujinx.exe (Ryubing)" spellcheck="false">
+        </label>
+      </fieldset>
+      <fieldset>
+        <legend>Appearance</legend>
+        <div class="picker" id="styles" role="radiogroup" aria-label="Style"></div>
+        <div class="picker" id="palettes" role="radiogroup" aria-label="Colours"></div>
+        <label class="row">Accent colour<input type="color" id="accent"></label>
+        <label class="row">Cover size
+          <span class="range"><input type="range" id="cover-size" min="110" max="300" step="10"><output id="cover-size-value"></output></span>
+        </label>
+      </fieldset>
+    </div>
+    <p class="form-error" id="settings-error" role="alert"></p>
+    <div class="actions">
+      <button type="button" class="btn" id="settings-cancel">Cancel</button>
+      <button type="submit" class="btn primary" id="settings-save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+<script src="mock.js"></script>
+<script src="themes.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

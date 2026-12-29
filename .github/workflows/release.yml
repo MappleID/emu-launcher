@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Check the tag against Cargo.toml
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+          $version = ($metadata | ConvertFrom-Json).packages[0].version
+          $allowed = @("v$version")
+          if ($version -match '^(\d+\.\d+)\.0$') { $allowed += "v$($Matches[1])" }
+          if ($allowed -cnotcontains $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version (expected $($allowed -join ' or '))"
+          }
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/emu-launcher.exe dist/emu-launcher.exe
+
+          # A dynamically linked C runtime would not start on a clean PC.
+          $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("dist/emu-launcher.exe"))
+          if ($text -match '(?i)(vcruntime\d+\w*|msvcp\d+\w*|api-ms-win-crt-[\w-]+)\.dll') {
+            throw "emu-launcher.exe depends on $($Matches[0])"
+          }
+
+          $hash = (Get-FileHash dist/emu-launcher.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content dist/emu-launcher.exe.sha256 "$hash  emu-launcher.exe`n" -NoNewline -Encoding ascii
+
+      - name: Collect licence notices
+        shell: pwsh
+        run: |
+          # The exe contains these libraries, so their notices ship with it.
+          $target = "x86_64-pc-windows-msvc"
+          $used = cargo tree -e normal,no-proc-macro --target $target --locked --prefix none -f '{p}'
+          if ($LASTEXITCODE -ne 0) { throw "cargo tree failed" }
+          $used = $used | ForEach-Object { ($_ -split ' ')[0..1] -join ' ' } | Sort-Object -Unique
+          $metadata = cargo metadata --format-version 1 --filter-platform $target --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+
+          $text = @("===== LICENSE ====="; Get-Content ../LICENSE -Raw)
+          $text += foreach ($package in ($metadata | ConvertFrom-Json).packages | Sort-Object name, version) {
+            if ($package.name -eq "emu-launcher" -or $used -cnotcontains "$($package.name) v$($package.version)") { continue }
+            "===== $($package.name) $($package.version): $($package.license) $($package.repository) ====="
+            $root = Split-Path $package.manifest_path
+            $found = @(Get-ChildItem $root -File | Where-Object Name -Match '^(licen[cs]e|copying|copyright|notice|unlicense)')
+            foreach ($file in $found) { "--- $($file.Name)"; Get-Content $file.FullName -Raw }
+          }
+          Set-Content dist/emu-launcher-licenses.txt $text -Encoding utf8
+
+      - name: Publish the GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $files = "dist/emu-launcher.exe", "dist/emu-launcher.exe.sha256", "dist/emu-launcher-licenses.txt"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --verify-tag --title $tag --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh could not publish $tag" }

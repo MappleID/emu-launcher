@@ -1,0 +1,63 @@
+//! Shared types.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Add a system here to support a new emulator.
+pub struct System {
+    pub id: &'static str,
+    pub extensions: &'static [&'static str],
+    pub emulator_exe: &'static str,
+    pub launch_args: &'static [&'static str],
+    /// Folder name on thumbnails.libretro.com, if it has one.
+    pub libretro_name: Option<&'static str>,
+}
+
+pub const SYSTEMS: &[System] = &[
+    System { id: "gba", extensions: &["gba"], emulator_exe: "mGBA.exe", launch_args: &["-f"], libretro_name: Some("Nintendo - Game Boy Advance") },
+    System { id: "ds", extensions: &["nds", "dsi", "srl"], emulator_exe: "melonDS.exe", launch_args: &["-f"], libretro_name: Some("Nintendo - Nintendo DS") },
+    System { id: "switch", extensions: &["nsp", "xci"], emulator_exe: "Ryujinx.exe", launch_args: &["-f"], libretro_name: None },
+];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Game {
+    /// Stable across rescans.
+    pub id: String,
+    pub title: String,
+    pub file_name: String,
+    pub path: String,
+    /// A `System::id`.
+    pub system: String,
+    /// Absolute path of the thumbnail inside the app data folder.
+    pub cover: Option<String>,
+    pub custom_cover: bool,
+    /// Unix seconds.
+    pub last_played: Option<u64>,
+    pub play_seconds: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub rom_dirs: Vec<String>,
+    /// System id -> emulator exe path.
+    pub emulators: BTreeMap<String, String>,
+    /// "dark" or "light".
+    pub theme: String,
+    /// CSS hex colour.
+    pub accent: String,
+    /// Cover width in CSS pixels.
+    pub cover_size: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { rom_dirs: vec![], emulators: BTreeMap::new(), theme: "dark".into(), accent: "#4f8cff".into(), cover_size: 170 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Library {
+    pub games: Vec<Game>,
+    pub settings: Settings,
+}
