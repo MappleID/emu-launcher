@@ -54,9 +54,9 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/emu-launcher.exe dist/emu-launcher.exe
 
-          # A dynamically linked C runtime would not start on a clean PC.
+          # The Visual C++ runtime is not on a clean PC. The api-ms-win-crt-* files ship with Windows.
           $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("dist/emu-launcher.exe"))
-          if ($text -match '(?i)(vcruntime\d+\w*|msvcp\d+\w*|api-ms-win-crt-[\w-]+)\.dll') {
+          if ($text -match '(?i)(vcruntime\d+\w*|msvcp\d+\w*)\.dll') {
             throw "emu-launcher.exe depends on $($Matches[0])"
           }
 
