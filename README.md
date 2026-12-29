@@ -22,8 +22,6 @@ To check the download, save the [.sha256 file](https://github.com/MappleID/emu-l
 (Get-FileHash .\emu-launcher.exe -Algorithm SHA256).Hash -eq (-split (Get-Content .\emu-launcher.exe.sha256))[0]
 ```
 
-The download is the latest release. Newer features listed under "Unreleased" in the [changelog](CHANGELOG.md) need a [build from source](#build-from-source).
-
 ## Setup
 
 | System | Emulator | Game files | Status |
