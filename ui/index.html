@@ -13,7 +13,8 @@
     <button type="button" class="tab" data-tab="all" title="Ctrl+1">All<span class="count"></span></button>
     <button type="button" class="tab" data-tab="gba" title="Ctrl+2">GBA<span class="count"></span></button>
     <button type="button" class="tab" data-tab="ds" title="Ctrl+3">DS<span class="count"></span></button>
-    <button type="button" class="tab" data-tab="switch" title="Ctrl+4">Switch<span class="count"></span></button>
+    <button type="button" class="tab" data-tab="3ds" title="Ctrl+4">3DS<span class="count"></span></button>
+    <button type="button" class="tab" data-tab="switch" title="Ctrl+5">Switch<span class="count"></span></button>
   </nav>
   <div class="tools">
     <div class="search">
@@ -61,6 +62,7 @@
     <button type="button" role="menuitem" data-action="rename">Rename</button>
     <button type="button" role="menuitem" data-action="set-cover">Change cover</button>
     <button type="button" role="menuitem" data-action="reset-cover">Reset cover</button>
+    <button type="button" role="menuitem" data-action="open-mods">Open mods folder</button>
   </div>
 </div>
 
@@ -97,6 +99,9 @@
         </label>
         <label class="field">Nintendo DS
           <input type="text" data-emulator="ds" placeholder="Full path to melonDS.exe" spellcheck="false">
+        </label>
+        <label class="field">Nintendo 3DS
+          <input type="text" data-emulator="3ds" placeholder="Full path to azahar.exe (Azahar)" spellcheck="false">
         </label>
         <label class="field">Switch
           <input type="text" data-emulator="switch" placeholder="Full path to Ryujinx.exe (Ryubing)" spellcheck="false">

@@ -4,9 +4,9 @@
   const invoke = (name, args) => backend.core.invoke(name, args);
   const $ = id => document.getElementById(id);
 
-  const TABS = ['all', 'gba', 'ds', 'switch'];
-  const SYSTEM_NAMES = { gba: 'Game Boy Advance', ds: 'Nintendo DS', switch: 'Switch' };
-  const SHORT_NAMES = { all: 'All', gba: 'GBA', ds: 'DS', switch: 'Switch' };
+  const TABS = ['all', 'gba', 'ds', '3ds', 'switch'];
+  const SYSTEM_NAMES = { gba: 'Game Boy Advance', ds: 'Nintendo DS', '3ds': 'Nintendo 3DS', switch: 'Switch' };
+  const SHORT_NAMES = { all: 'All', gba: 'GBA', ds: 'DS', '3ds': '3DS', switch: 'Switch' };
 
   const scroller = $('scroller');
   const search = $('search');
@@ -225,6 +225,7 @@
     $('notice').hidden = !missing;
     $('notice').textContent = !missing ? ''
       : tab === 'switch' ? 'No Switch emulator is set. Install Ryubing, then add its path in Settings.'
+      : tab === '3ds' ? 'No 3DS emulator is set. Install Azahar, then add its path in Settings.'
       : `No ${SHORT_NAMES[tab]} emulator is set. Add its path in Settings.`;
   }
 
@@ -247,6 +248,12 @@
       text = settings.emulators?.switch
         ? 'Put .nsp or .xci files in one of your ROM folders. They appear here automatically.'
         : 'Switch needs Ryubing, which is not set up. Once installed, set its path in Settings and put .nsp or .xci files in a ROM folder.';
+      emptyAction = openSettings;
+    } else if (tab === '3ds') {
+      [title, label] = ['No 3DS games yet', 'Open settings'];
+      text = settings.emulators?.['3ds']
+        ? 'Put .3ds, .cci, .cxi, .zcci, .zcxi or .3dsx files in one of your ROM folders. They appear here automatically.'
+        : '3DS needs Azahar, which is not set up. Once installed, set its path in Settings and put .3ds, .cci, .cxi, .zcci, .zcxi or .3dsx files in a ROM folder.';
       emptyAction = openSettings;
     } else if (!settings.rom_dirs?.length) {
       [title, text, label] = ['Add your games', 'Choose the folder where your ROMs are kept.', 'Open settings'];
@@ -342,7 +349,7 @@
     }
   }
 
-  function toast(message) {
+  function toast(message, { keep = false } = {}) {
     const host = $('toasts');
     if ([...host.children].some(t => t.firstChild.textContent === message)) return;
     const node = element('div', 'toast');
@@ -353,7 +360,17 @@
     node.append(element('span', '', message), close);
     host.append(node);
     while (host.children.length > 3) host.firstChild.remove();
-    setTimeout(() => node.remove(), 7000);
+    if (!keep) setTimeout(() => node.remove(), 7000);
+  }
+
+  async function openMods(id) {
+    try {
+      // Explorer covers the launcher, so a note stays until dismissed.
+      const note = await invoke('open_mods', { id });
+      if (note) toast(note, { keep: true });
+    } catch (e) {
+      toast(String(e));
+    }
   }
 
   function setTab(next) {
@@ -384,7 +401,7 @@
   const menuLayer = $('menu-layer');
   const menu = $('menu');
   let menuId = null;
-  const menuItems = () => [...menu.querySelectorAll('button:enabled')];
+  const menuItems = () => [...menu.querySelectorAll('button:enabled:not([hidden])')];
 
   function openMenu(card, x, y) {
     const game = gameById(card.dataset.id);
@@ -392,6 +409,9 @@
     menuId = game.id;
     select(card.dataset.key, { focus: true });
     menu.querySelector('[data-action="reset-cover"]').disabled = !game.cover;
+    const mods = menu.querySelector('[data-action="open-mods"]');
+    mods.hidden = game.system === 'ds';
+    mods.textContent = game.system === 'gba' ? 'Open patch folder' : 'Open mods folder';
     menuLayer.hidden = false;
     const box = card.getBoundingClientRect();
     if (!x && !y) [x, y] = [box.left + 20, box.top + 20];
@@ -412,6 +432,7 @@
     const id = menuId;
     closeMenu();
     if (action === 'rename') openRename(id);
+    else if (action === 'open-mods') openMods(id);
     else changeCover(id, action === 'set-cover' ? 'set_cover' : 'reset_cover');
   });
   menuLayer.addEventListener('click', event => { if (event.target === menuLayer) closeMenu(); });

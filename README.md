@@ -28,6 +28,7 @@ To check the download, save the [.sha256 file](https://github.com/MappleID/emu-l
 |---|---|---|---|
 | Game Boy Advance | [mGBA](https://mgba.io) | `.gba` | Tested |
 | Nintendo DS | [melonDS](https://melonds.kuribo64.net) | `.nds` `.dsi` `.srl` | Should work |
+| Nintendo 3DS | [Azahar](https://azahar-emu.org) | `.3ds` `.cci` `.cxi` `.zcci` `.zcxi` `.3dsx` (decrypted) | Not tested |
 | Switch | [Ryubing](https://ryujinx.app) | `.nsp` `.xci` | Not tested |
 
 This layout needs no setup:
@@ -48,11 +49,19 @@ Otherwise, open **Settings** and add your ROM folders and emulator paths. Subfol
 | Play | Click, or Enter |
 | Move | Arrows, Home, End |
 | Search | Just type (Esc clears) |
-| Switch tabs | Ctrl+1 to Ctrl+4 |
+| Switch tabs | Ctrl+1 to Ctrl+5 |
 | Rename | F2 |
-| Rename or change cover | Right-click |
+| Rename, change cover, open mod folder | Right-click |
 
-Titles come from file names, without the bracketed tags. GBA and DS box art is downloaded from [libretro thumbnails](https://thumbnails.libretro.com), so [No-Intro](https://no-intro.org) style names work best. Switch games need your own cover.
+Titles come from file names, without the bracketed tags. GBA, DS and 3DS box art is downloaded from [libretro thumbnails](https://thumbnails.libretro.com), so [No-Intro](https://no-intro.org) style names work best. Switch games need your own cover.
+
+## Mods
+
+Right-click a game:
+
+- **Switch and 3DS:** *Open mods folder* opens that game's folder in Ryubing or Azahar.
+- **GBA:** *Open patch folder* shows the game file. Put a `.bps`, `.ups` or `.ips` patch with the same name next to it and mGBA applies it.
+- **DS:** melonDS has no mod folder.
 
 ## Themes
 
@@ -89,4 +98,4 @@ Settings, play time and covers are in `%APPDATA%\local.emulauncher`. To uninstal
 
 ## License
 
-[MIT](LICENSE). Not affiliated with Nintendo, mGBA, melonDS or Ryubing. Box art belongs to its owners. Use games you have the right to use.
+[MIT](LICENSE). Not affiliated with Nintendo, mGBA, melonDS, Azahar or Ryubing. Box art belongs to its owners. Use games you have the right to use.

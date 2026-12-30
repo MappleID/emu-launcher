@@ -38,6 +38,7 @@ struct Exited {
 fn emulator_name(system: &System) -> &'static str {
     match system.id {
         "switch" => "Ryubing",
+        "3ds" => "Azahar",
         _ => system.emulator_exe.trim_end_matches(".exe"),
     }
 }
@@ -235,6 +236,26 @@ mod tests {
         assert_eq!(command.get_program(), exe.as_os_str());
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["-f".as_ref(), rom.as_os_str()]);
         assert_eq!(command.get_current_dir(), Some(Path::new(r"C:\Emu Folder")));
+    }
+
+    #[test]
+    fn each_system_gets_its_launch_arguments() {
+        let args = |id: &str| {
+            let system = SYSTEMS.iter().find(|s| s.id == id).unwrap();
+            let command = build_command(system, Path::new("emu.exe"), Path::new("game"));
+            command.get_args().map(|a| a.to_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(args("3ds"), ["-f", "game"]);
+        assert_eq!(args("switch"), ["--fullscreen", "game"]);
+    }
+
+    #[test]
+    fn calls_the_3ds_emulator_azahar() {
+        let t = Temp::new();
+        let g = game("3ds", &t.file("a.3ds"));
+        assert!(error(&g, None).contains("Azahar is not set up"));
+        assert!(error(&g, t.0.join("azahar.exe").to_str()).contains("Azahar was not found"));
+        assert!(validate(&g, Some(&t.file("azahar.exe"))).is_ok());
     }
 
     #[test]

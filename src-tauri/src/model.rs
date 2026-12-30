@@ -15,7 +15,8 @@ pub struct System {
 pub const SYSTEMS: &[System] = &[
     System { id: "gba", extensions: &["gba"], emulator_exe: "mGBA.exe", launch_args: &["-f"], libretro_name: Some("Nintendo - Game Boy Advance") },
     System { id: "ds", extensions: &["nds", "dsi", "srl"], emulator_exe: "melonDS.exe", launch_args: &["-f"], libretro_name: Some("Nintendo - Nintendo DS") },
-    System { id: "switch", extensions: &["nsp", "xci"], emulator_exe: "Ryujinx.exe", launch_args: &["-f"], libretro_name: None },
+    System { id: "3ds", extensions: &["3ds", "cci", "cxi", "zcci", "zcxi", "3dsx"], emulator_exe: "azahar.exe", launch_args: &["-f"], libretro_name: Some("Nintendo - Nintendo 3DS") },
+    System { id: "switch", extensions: &["nsp", "xci"], emulator_exe: "Ryujinx.exe", launch_args: &["--fullscreen"], libretro_name: None },
 ];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

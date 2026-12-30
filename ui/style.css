@@ -164,6 +164,7 @@ main h2 { margin-bottom: 12px; color: var(--muted); }
 }
 .card[data-system="gba"] .placeholder { --tint: #7b61d9; }
 .card[data-system="ds"] .placeholder { --tint: #2f97a8; }
+.card[data-system="3ds"] .placeholder { --tint: #c98a2e; }
 .card[data-system="switch"] .placeholder { --tint: #d65a5a; }
 .placeholder .name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; overflow-wrap: anywhere; font-weight: 600; font-size: clamp(12px, 9cqw, 18px); line-height: 1.25; }
 .placeholder .tag { font-size: 11px; color: var(--muted); }

@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.2 (2026-12-29)
+
+### Added
+- **3DS games** with Azahar, including their own tab and box art. Azahar support is not yet tested.
+- **Mod folders:** right-click a Switch or 3DS game to open its mods folder, or a GBA game to open its patch folder.
+
+### Changed
+- Ctrl+1 to Ctrl+5 switch tabs (3DS is Ctrl+4, Switch is Ctrl+5).
+
+### Fixed
+- Switch cartridge images (`.xci`) with a bundled update were hidden.
+- Ryubing is started with `--fullscreen`.
+
 ## v1.1 (2026-12-28)
 
 Themes overhaul.

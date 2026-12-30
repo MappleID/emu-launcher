@@ -5,6 +5,7 @@ mod art;
 mod launch;
 mod library;
 mod model;
+mod mods;
 
 use model::{Library, Look, Settings};
 use std::sync::Mutex;
@@ -73,6 +74,11 @@ fn launch_game(app: AppHandle, id: String) -> Result<(), String> {
     launch::launch(app, id)
 }
 
+#[tauri::command(async)]
+fn open_mods(app: AppHandle, id: String) -> Result<Option<String>, String> {
+    mods::open(app, id)
+}
+
 #[tauri::command]
 fn fetch_covers(app: AppHandle) {
     art::fetch_missing(app)
@@ -113,7 +119,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_library, rescan, save_settings, rename_game, launch_game, fetch_covers, set_cover, reset_cover,
-            open_themes, close_themes, save_look
+            open_themes, close_themes, save_look, open_mods
         ])
         .run(tauri::generate_context!())
         .expect("error while running the launcher");

@@ -20,6 +20,7 @@
       game('soulsilver', 'ds', 'Paper Kingdom', 'nds', null, 0),
       game('white', 'ds', 'Snowbound Post', 'nds', null, 0),
       game('white2', 'ds', 'Moth Parade', 'nds', null, 0),
+      game('ruby', '3ds', 'Harbor of Glass', '3ds', null, 0),
     ],
     settings: {
       rom_dirs: ['C:\\Games\\roms'],
@@ -61,6 +62,7 @@
     get_library: copy,
     rescan: copy,
     fetch_covers: () => null,
+    open_mods: () => null,
     save_settings: ({ settings }) => { library.settings = settings; return copy(); },
     rename_game: ({ id, title }) => { find(id).title = title; return copy(); },
     set_cover: copy,

@@ -174,7 +174,7 @@ impl Store {
 }
 
 /// Splits a No-Intro style file name into the clean title and its bracketed tags.
-fn split_title(file_name: &str) -> (String, Vec<String>) {
+pub(crate) fn split_title(file_name: &str) -> (String, Vec<String>) {
     let stem = Path::new(file_name).file_stem().unwrap_or_default().to_string_lossy().replace('_', " ");
     let mut base = String::new();
     let mut tags = Vec::new();
@@ -200,17 +200,24 @@ fn split_title(file_name: &str) -> (String, Vec<String>) {
 }
 
 /// Switch updates and DLC, recognised by their tags or title id (a base game's id ends in 000
-/// with an even digit before it).
+/// with an even digit before it). A `[BASE]` tag outranks the id: a base game with its update
+/// bundled can carry the update's id. An `.xci` is a cartridge image, so it always holds a game.
 fn is_switch_extra(file_name: &str) -> bool {
-    split_title(file_name).1.iter().any(|tag| {
-        let tag = tag.trim();
-        if ["upd", "update", "dlc"].iter().any(|t| tag.eq_ignore_ascii_case(t)) {
-            return true;
-        }
-        tag.len() == 16
-            && tag.starts_with("01")
-            && u64::from_str_radix(tag, 16).is_ok_and(|id| id & 0x1FFF != 0)
-    })
+    if Path::new(file_name).extension().is_some_and(|e| e.eq_ignore_ascii_case("xci")) {
+        return false;
+    }
+    let tags = split_title(file_name).1;
+    let tagged = |names: &[&str]| tags.iter().any(|tag| names.iter().any(|n| tag.trim().eq_ignore_ascii_case(n)));
+    if tagged(&["upd", "update", "dlc"]) {
+        return true;
+    }
+    !tagged(&["base"])
+        && tags.iter().any(|tag| {
+            let tag = tag.trim();
+            tag.len() == 16
+                && tag.starts_with("01")
+                && u64::from_str_radix(tag, 16).is_ok_and(|id| id & 0x1FFF != 0)
+        })
 }
 
 struct Found {
@@ -401,7 +408,7 @@ mod tests {
         t.file("Emulators/roms/Pokemon - Emerald Version (USA, Europe).gba");
         t.file("Emulators/roms/Pokemon - Emerald Version (USA, Europe).sav");
         t.file("Emulators/roms/ds/deeper/Pokemon - White Version 2 (USA, Europe) (NDSi Enhanced).NDS");
-        t.file("Emulators/roms/Other (USA) (Rev 2).3ds");
+        t.file("Emulators/roms/Other (USA) (Rev 2).cia");
         let s = t.store();
         assert_eq!(s.settings.rom_dirs, [t.0.join("Emulators").join("roms").to_string_lossy()]);
         assert_eq!(s.settings.emulators["gba"], mgba.to_string_lossy());
@@ -515,6 +522,13 @@ mod tests {
     }
 
     #[test]
+    fn base_game_with_bundled_update_is_listed() {
+        let t = Temp::new();
+        t.file("Emulators/roms/The Legend of Zelda Breath of the Wild [01007EF00011E800][BASE][v1.5.0](axekin.fr).xci");
+        assert_eq!(titles(&t.store()), ["The Legend of Zelda Breath of the Wild"]);
+    }
+
+    #[test]
     fn switch_updates_and_dlc_are_hidden() {
         let t = Temp::new();
         t.file("Emulators/roms/Base [0100ABCDEF012000][v0].nsp");
@@ -522,7 +536,32 @@ mod tests {
         t.file("Emulators/roms/Base [0100ABCDEF013001][v0].nsp");
         t.file("Emulators/roms/Base Extra [DLC].nsp");
         t.file("Emulators/roms/Card.xci");
+        t.file("Emulators/roms/Update [UPD].nsp");
+        t.file("Emulators/roms/Patch [update].NSP");
+        t.file("Emulators/roms/Tagged [0100ABCDEF014800][BASE][UPD].nsp");
         assert_eq!(titles(&t.store()), ["Base", "Card"]);
+    }
+
+    #[test]
+    fn xci_is_never_hidden_and_a_base_tag_outranks_the_id() {
+        let t = Temp::new();
+        t.file("Emulators/roms/Card [0100ABCDEF012800][UPD].XCI");
+        t.file("Emulators/roms/Extra [DLC].xci");
+        t.file("Emulators/roms/Whole [0100ABCDEF016800][base].nsp");
+        assert_eq!(titles(&t.store()), ["Card", "Extra", "Whole"]);
+    }
+
+    #[test]
+    fn three_ds_games_and_emulator_are_found() {
+        let t = Temp::new();
+        let azahar = t.file("Emulators/Azahar/azahar.exe");
+        for name in ["a.3ds", "b.cci", "c.CXI", "d.zcci", "e.zcxi", "f.3dsx", "installer.cia"] {
+            t.file(&format!("Emulators/roms/{name}"));
+        }
+        let s = t.store();
+        assert_eq!(titles(&s), ["a", "b", "c", "d", "e", "f"]);
+        assert!(s.games.iter().all(|g| g.system == "3ds"));
+        assert_eq!(s.settings.emulators["3ds"], azahar.to_string_lossy());
     }
 
     #[test]
