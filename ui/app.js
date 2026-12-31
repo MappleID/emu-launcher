@@ -7,6 +7,7 @@
   const TABS = ['all', 'gba', 'ds', '3ds', 'switch'];
   const SYSTEM_NAMES = { gba: 'Game Boy Advance', ds: 'Nintendo DS', '3ds': 'Nintendo 3DS', switch: 'Switch' };
   const SHORT_NAMES = { all: 'All', gba: 'GBA', ds: 'DS', '3ds': '3DS', switch: 'Switch' };
+  const MAC = /^Mac/.test(navigator.platform);
 
   const scroller = $('scroller');
   const search = $('search');
@@ -561,6 +562,8 @@
       $('settings-save').disabled = false;
     }
   });
+  $('settings-cancel').addEventListener('click', () => settingsDialog.close());
+
   // ---------- Input ----------
 
   scroller.addEventListener('click', event => {
@@ -639,13 +642,13 @@
     if (!menuLayer.hidden) return menuKey(event);
     if (renameDialog.open || settingsDialog.open) return;
 
-    if (event.ctrlKey && !event.altKey) {
+    if ((MAC ? event.metaKey : event.ctrlKey) && !event.altKey) {
       const next = TABS[Number(key) - 1];
       if (next) { event.preventDefault(); setTab(next); }
       else if (key.toLowerCase() === 'f') { event.preventDefault(); search.select(); }
       return;
     }
-    if (event.altKey || event.metaKey) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
 
     const inSearch = event.target === search;
     const onCard = !!event.target.closest?.('.card');
@@ -685,6 +688,30 @@
   window.addEventListener('blur', closeMenu);
   window.addEventListener('resize', () => { closeMenu(); render(); });
   scroller.addEventListener('wheel', closeMenu, { passive: true });
+
+  // ---------- Mac wording ----------
+
+  if (MAC) {
+    document.querySelectorAll('.tab').forEach(b => { b.title = b.title.replace('Ctrl+', 'Cmd+'); });
+    // F2 is a hardware key on Mac keyboards unless fn is held.
+    document.querySelector('.hints').innerHTML = '<kbd>Return</kbd> Play <kbd>fn F2</kbd> Rename';
+    const apps = { gba: 'mGBA.app', ds: 'melonDS.app', '3ds': 'Azahar.app (Azahar)', switch: 'Ryujinx.app (Ryubing)' };
+    emulatorInputs.forEach(i => { i.placeholder = `Full path to ${apps[i.dataset.emulator]}`; });
+  }
+
+  // ---------- Gamepad ----------
+
+  // What gamepad.js drives.
+  window.LAUNCHER = {
+    tabs: TABS,
+    tab: () => tab,
+    // A game is starting or running, or the cover file dialog may be open.
+    busy: () => running.size > 0 || coverBusy,
+    selectedGame,
+    selectedCard: () => cardFor(selected),
+    menuItems,
+    move, launch, setTab, openMenu, closeMenu, openSettings, clearSearch,
+  };
 
   // ---------- Start ----------
 

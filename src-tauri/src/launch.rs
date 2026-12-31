@@ -43,6 +43,34 @@ fn emulator_name(system: &System) -> &'static str {
     }
 }
 
+/// Whether `path` is named like a macOS application bundle.
+pub(crate) fn is_bundle(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))
+}
+
+/// The folder of a bundle that holds its programs.
+pub(crate) fn bundle_programs(bundle: &Path) -> PathBuf {
+    bundle.join("Contents").join("MacOS")
+}
+
+/// The program to run for a `.app` bundle: the one called `name`, else the only one there is.
+/// Any other path is returned as it is.
+fn resolve_bundle(path: PathBuf, name: &str) -> PathBuf {
+    if !is_bundle(&path) || !path.is_dir() {
+        return path;
+    }
+    let programs = bundle_programs(&path);
+    let named = programs.join(name);
+    if named.is_file() {
+        return named;
+    }
+    let mut files = std::fs::read_dir(programs).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file());
+    match (files.next(), files.next()) {
+        (Some(only), None) => only,
+        _ => path,
+    }
+}
+
 /// Checks everything needed to start `game`; `emulator` is the configured exe path, if any.
 fn validate(game: &Game, emulator: Option<&str>) -> Result<(&'static System, PathBuf, PathBuf), String> {
     let system = SYSTEMS
@@ -58,6 +86,7 @@ fn validate(game: &Game, emulator: Option<&str>) -> Result<(&'static System, Pat
         }
         None => return Err(format!("{name} is not set up yet. Set its location in Settings.")),
     };
+    let emulator = if cfg!(target_os = "macos") { resolve_bundle(emulator, system.emulator_exe) } else { emulator };
     if !emulator.is_file() {
         return Err(format!("{name} was not found at {}. Check its location in Settings.", emulator.display()));
     }
@@ -227,15 +256,54 @@ mod tests {
         assert!(error(&game("n64", &rom), Some(&exe)).contains("unsupported system"));
     }
 
-    #[test]
-    fn builds_argument_array_in_emulator_folder() {
-        let system = &SYSTEMS[0];
-        let exe = Path::new(r"C:\Emu Folder\mGBA.exe");
-        let rom = Path::new(r"D:\roms\A & B (USA) %x%.gba");
-        let command = build_command(system, exe, rom);
+    fn check_command(exe: &str, rom: &str, folder: &str) {
+        let (exe, rom) = (Path::new(exe), Path::new(rom));
+        let command = build_command(&SYSTEMS[0], exe, rom);
         assert_eq!(command.get_program(), exe.as_os_str());
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["-f".as_ref(), rom.as_os_str()]);
-        assert_eq!(command.get_current_dir(), Some(Path::new(r"C:\Emu Folder")));
+        assert_eq!(command.get_current_dir(), Some(Path::new(folder)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn builds_argument_array_in_emulator_folder() {
+        check_command(r"C:\Emu Folder\mGBA.exe", r"D:\roms\A & B (USA) %x%.gba", r"C:\Emu Folder");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builds_argument_array_in_emulator_folder() {
+        let folder = "/Applications/Emu Folder/mGBA.app/Contents/MacOS";
+        check_command(&format!("{folder}/mGBA"), "/Volumes/roms/A & B (USA) $x.gba", folder);
+    }
+
+    #[test]
+    fn resolves_an_app_bundle_to_the_program_inside() {
+        let t = Temp::new();
+        let app = t.0.join("mGBA.app");
+        let programs = bundle_programs(&app);
+        fs::create_dir_all(&programs).unwrap();
+        assert_eq!(resolve_bundle(app.clone(), "mGBA"), app, "an empty bundle stays as it is");
+        fs::write(programs.join("renamed"), b"").unwrap();
+        assert_eq!(resolve_bundle(app.clone(), "mGBA"), programs.join("renamed"));
+        fs::write(programs.join("helper"), b"").unwrap();
+        assert_eq!(resolve_bundle(app.clone(), "mGBA"), app, "two programs and neither is named");
+        fs::write(programs.join("mGBA"), b"").unwrap();
+        assert_eq!(resolve_bundle(app.clone(), "mGBA"), programs.join("mGBA"));
+        let plain = PathBuf::from(t.file("plain"));
+        assert_eq!(resolve_bundle(plain.clone(), "mGBA"), plain);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn accepts_an_app_bundle() {
+        let t = Temp::new();
+        let rom = t.file("a.gba");
+        let app = t.0.join("mGBA.app");
+        fs::create_dir_all(bundle_programs(&app)).unwrap();
+        fs::write(bundle_programs(&app).join("mGBA"), b"").unwrap();
+        let (_, emulator, _) = validate(&game("gba", &rom), app.to_str()).unwrap();
+        assert_eq!(emulator, bundle_programs(&app).join("mGBA"));
     }
 
     #[test]
@@ -284,17 +352,18 @@ mod tests {
         assert!(!FLAG.load(Ordering::SeqCst));
     }
 
-    fn cmd(args: &[&str]) -> Child {
-        Command::new("cmd").args(args).stdout(std::process::Stdio::null()).spawn().unwrap()
+    fn shell(script: &str) -> Child {
+        let (program, flag) = if cfg!(windows) { ("cmd", "/c") } else { ("sh", "-c") };
+        Command::new(program).args([flag, script]).stdout(std::process::Stdio::null()).spawn().unwrap()
     }
 
     #[test]
     fn reports_how_the_emulator_exited() {
-        let (_, failed) = wait(cmd(&["/c", "exit", "3"]), "mGBA");
+        let (_, failed) = wait(shell("exit 3"), "mGBA");
         assert!(failed.unwrap().contains("exit code 3"));
-        let (_, quick) = wait(cmd(&["/c", "exit", "0"]), "mGBA");
+        let (_, quick) = wait(shell("exit 0"), "mGBA");
         assert!(quick.unwrap().contains("right after starting"));
-        let (played, fine) = wait(cmd(&["/c", "ping -n 4 127.0.0.1"]), "mGBA");
+        let (played, fine) = wait(shell(if cfg!(windows) { "ping -n 4 127.0.0.1" } else { "sleep 3" }), "mGBA");
         assert!(played >= QUICK_EXIT);
         assert_eq!(fine, None);
     }

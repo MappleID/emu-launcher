@@ -2,6 +2,17 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// An emulator's program name: `name.exe` on Windows, `name` elsewhere (inside its `.app` on macOS).
+macro_rules! exe {
+    ($name:literal) => {
+        if cfg!(windows) {
+            concat!($name, ".exe")
+        } else {
+            $name
+        }
+    };
+}
+
 /// Add a system here to support a new emulator.
 pub struct System {
     pub id: &'static str,
@@ -13,10 +24,10 @@ pub struct System {
 }
 
 pub const SYSTEMS: &[System] = &[
-    System { id: "gba", extensions: &["gba"], emulator_exe: "mGBA.exe", launch_args: &["-f"], libretro_name: Some("Nintendo - Game Boy Advance") },
-    System { id: "ds", extensions: &["nds", "dsi", "srl"], emulator_exe: "melonDS.exe", launch_args: &["-f"], libretro_name: Some("Nintendo - Nintendo DS") },
-    System { id: "3ds", extensions: &["3ds", "cci", "cxi", "zcci", "zcxi", "3dsx"], emulator_exe: "azahar.exe", launch_args: &["-f"], libretro_name: Some("Nintendo - Nintendo 3DS") },
-    System { id: "switch", extensions: &["nsp", "xci"], emulator_exe: "Ryujinx.exe", launch_args: &["--fullscreen"], libretro_name: None },
+    System { id: "gba", extensions: &["gba"], emulator_exe: exe!("mGBA"), launch_args: &["-f"], libretro_name: Some("Nintendo - Game Boy Advance") },
+    System { id: "ds", extensions: &["nds", "dsi", "srl"], emulator_exe: exe!("melonDS"), launch_args: &["-f"], libretro_name: Some("Nintendo - Nintendo DS") },
+    System { id: "3ds", extensions: &["3ds", "cci", "cxi", "zcci", "zcxi", "3dsx"], emulator_exe: exe!("azahar"), launch_args: &["-f"], libretro_name: Some("Nintendo - Nintendo 3DS") },
+    System { id: "switch", extensions: &["nsp", "xci"], emulator_exe: exe!("Ryujinx"), launch_args: &["--fullscreen"], libretro_name: None },
 ];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

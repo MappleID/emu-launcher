@@ -1,9 +1,9 @@
-//! Opening the folder where a game's emulator looks for mods, in Explorer.
+//! Opening the folder where a game's emulator looks for mods, in Explorer or Finder.
 use crate::model::Game;
+#[cfg(windows)]
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tauri::{AppHandle, Manager};
@@ -23,19 +23,54 @@ struct Plan {
     note: Option<String>,
 }
 
-/// The emulator's data folder: `portable` beside its exe if that exists, else `appdata\name`.
+/// The `.app` bundle that `emulator` is, or is a program of.
+fn bundle_of(emulator: &Path) -> Option<&Path> {
+    if crate::launch::is_bundle(emulator) {
+        return Some(emulator);
+    }
+    // bundle/Contents/MacOS/program
+    let bundle = emulator.ancestors().nth(3)?;
+    (crate::launch::is_bundle(bundle) && emulator.parent() == Some(crate::launch::bundle_programs(bundle).as_path()))
+        .then_some(bundle)
+}
+
+/// Where the emulator looks for its portable folder, in its order. On macOS that is beside the
+/// `.app`; Ryubing (`portable`) looks inside it first, Azahar (`user`) does not.
+fn portable_dirs(emulator: &Path, portable: &str, mac: bool) -> Vec<PathBuf> {
+    let beside = |path: &Path| path.parent().filter(|dir| !dir.as_os_str().is_empty()).map(|dir| dir.join(portable));
+    match bundle_of(emulator).filter(|_| mac) {
+        Some(bundle) => {
+            let inside = (portable == "portable").then(|| crate::launch::bundle_programs(bundle).join(portable));
+            inside.into_iter().chain(beside(bundle)).collect()
+        }
+        None => beside(emulator).into_iter().collect(),
+    }
+}
+
+/// The emulator's data folder: its portable folder if that exists, else `appdata/name`.
 fn data_dir(emulator: Option<&Path>, portable: &str, appdata: Option<&Path>, name: &str) -> Result<PathBuf, String> {
-    let beside = emulator
-        .and_then(Path::parent)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(portable))
-        .filter(|dir| dir.is_dir());
-    match beside {
+    let mac = cfg!(target_os = "macos");
+    let found = emulator.and_then(|emulator| portable_dirs(emulator, portable, mac).into_iter().find(|dir| dir.is_dir()));
+    match found {
         Some(dir) => Ok(dir),
         None => appdata
             .filter(|dir| !dir.as_os_str().is_empty())
             .map(|dir| dir.join(name))
-            .ok_or_else(|| "Could not find your AppData folder.".into()),
+            .ok_or_else(|| {
+                let folder = if mac { "Application Support" } else { "AppData" };
+                format!("Could not find your {folder} folder.")
+            }),
+    }
+}
+
+/// Where emulators keep their data when not portable: `%APPDATA%`, or on macOS
+/// `~/Library/Application Support`.
+fn app_data() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+        Some(PathBuf::from(home).join("Library").join("Application Support"))
+    } else {
+        std::env::var_os("APPDATA").map(PathBuf::from)
     }
 }
 
@@ -114,6 +149,7 @@ fn create(target: &Target) -> Result<(), String> {
 /// Explorer's command line. It splits on commas and wants the quotes around the path only, not
 /// around `/select,` as `Command::arg` would put them, so this is passed through unescaped.
 /// A Windows path cannot contain a quote.
+#[cfg(windows)]
 fn explorer_arg(target: &Target) -> Result<OsString, String> {
     let (prefix, path) = match target {
         Target::Folder(path) => ("\"", path),
@@ -125,6 +161,39 @@ fn explorer_arg(target: &Target) -> Result<OsString, String> {
     arg.push(path);
     arg.push("\"");
     Ok(arg)
+}
+
+#[cfg(windows)]
+fn reveal(target: &Target) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // Not waited for: Explorer's exit code is non-zero even when it works.
+    Command::new("explorer")
+        .raw_arg(explorer_arg(target)?)
+        .spawn()
+        .map_err(|e| format!("Could not open Explorer: {e}"))?;
+    Ok(())
+}
+
+/// `open <folder>` shows a folder in Finder; `open -R <file>` shows a file selected in its folder.
+#[cfg(not(windows))]
+fn open_command(target: &Target) -> Command {
+    let mut command = Command::new("open");
+    match target {
+        Target::Folder(path) => command.arg(path),
+        Target::Select(path) => command.arg("-R").arg(path),
+    };
+    command
+}
+
+#[cfg(not(windows))]
+fn reveal(target: &Target) -> Result<(), String> {
+    // `open` returns as soon as Finder has been asked.
+    let status = open_command(target).status().map_err(|e| format!("Could not open Finder: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Could not open Finder.".into())
+    }
 }
 
 /// Returns a note for the user, if there is something to tell.
@@ -141,14 +210,9 @@ pub fn open(app: AppHandle, id: String) -> Result<Option<String>, String> {
         (game, emulator)
     };
     let emulator = emulator.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(Path::new);
-    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
-    let plan = plan(&game, emulator, appdata.as_deref())?;
+    let plan = plan(&game, emulator, app_data().as_deref())?;
     create(&plan.target)?;
-    // Not waited for: Explorer's exit code is non-zero even when it works.
-    Command::new("explorer")
-        .raw_arg(explorer_arg(&plan.target)?)
-        .spawn()
-        .map_err(|e| format!("Could not open Explorer: {e}"))?;
+    reveal(&plan.target)?;
     Ok(plan.note)
 }
 
@@ -309,7 +373,8 @@ mod tests {
 
         let error = |game: &Game, appdata| plan(game, None, appdata).unwrap_err();
         assert!(error(&game("ds", &rom), None).contains("no mod folder"));
-        assert!(error(&game("switch", &rom), None).contains("AppData"));
+        let missing = if cfg!(target_os = "macos") { "Application Support" } else { "AppData" };
+        assert!(error(&game("switch", &rom), None).contains(missing));
         assert!(error(&game("gba", &t.0.join("gone.gba")), None).contains("is missing"));
         // A file where a folder is needed.
         let blocked = t.file("blocked", b"");
@@ -317,6 +382,32 @@ mod tests {
         assert!(message.starts_with("Could not create"), "{message}");
     }
 
+    #[test]
+    fn mac_portable_folders_sit_beside_the_app() {
+        let apps = Path::new("Apps");
+        let bundle = apps.join("Emu.app");
+        let program = bundle.join("Contents").join("MacOS").join("Emu");
+        for emulator in [&bundle, &program] {
+            assert_eq!(portable_dirs(emulator, "user", true), [apps.join("user")]);
+            let inside = bundle.join("Contents").join("MacOS").join("portable");
+            assert_eq!(portable_dirs(emulator, "portable", true), [inside, apps.join("portable")]);
+        }
+        let bare = apps.join("Emu");
+        assert_eq!(portable_dirs(&bare, "portable", true), [apps.join("portable")]);
+        // Elsewhere a bundle-like path means nothing special.
+        assert_eq!(portable_dirs(&program, "user", false), [program.with_file_name("user")]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn asks_finder_to_open_or_select() {
+        let path = PathBuf::from("/Volumes/My Roms/A, B (USA) [!].gba");
+        let args = |target| open_command(&target).get_args().map(|a| a.to_os_string()).collect::<Vec<_>>();
+        assert_eq!(args(Target::Folder(path.clone())), [path.as_os_str()]);
+        assert_eq!(args(Target::Select(path.clone())), ["-R".as_ref(), path.as_os_str()]);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn quotes_only_the_path_for_explorer() {
         let path = PathBuf::from(r"C:\My Roms\A, B (USA) [!] & %x%.gba");

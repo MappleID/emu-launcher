@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.3 (unreleased)
+
+### Added
+- **Controller support:** move, play, open the game menu, switch tabs and use menus, dialogs and the theme window with a gamepad. Not yet tried with a real controller.
+- **macOS version (experimental):** a universal `.dmg` for macOS 13 or later, not notarized. Not tested on real hardware.
+
+### Fixed
+- The Cancel button in Settings did nothing.
+
 ## v1.2 (2026-12-29)
 
 ### Added

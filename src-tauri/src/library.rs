@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FILE: &str = "library.json";
@@ -19,8 +19,10 @@ pub struct Store {
     pub games: Vec<Game>,
     /// Game id -> title typed by the user.
     custom_titles: BTreeMap<String, String>,
-    /// Where emulators are auto-detected.
+    /// The user's Emulators folder, where emulators and first-run ROMs are looked for.
     emu_root: Option<PathBuf>,
+    /// Further places emulators are auto-detected: the Applications folders on macOS.
+    app_dirs: Vec<PathBuf>,
     /// Set when the saved file could be neither read nor backed up, so it must not be replaced.
     locked: bool,
 }
@@ -42,11 +44,17 @@ struct SavedRef<'a> {
 
 impl Store {
     pub fn load(data_dir: PathBuf) -> Store {
-        let root = std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Documents").join("Emulators"));
-        Store::load_from(data_dir, root)
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        let root = home.as_ref().map(|home| home.join("Documents").join("Emulators"));
+        let app_dirs = if cfg!(target_os = "macos") {
+            [Some(PathBuf::from("/Applications")), home.map(|home| home.join("Applications"))].into_iter().flatten().collect()
+        } else {
+            Vec::new()
+        };
+        Store::load_from(data_dir, root, app_dirs)
     }
 
-    fn load_from(data_dir: PathBuf, emu_root: Option<PathBuf>) -> Store {
+    fn load_from(data_dir: PathBuf, emu_root: Option<PathBuf>, app_dirs: Vec<PathBuf>) -> Store {
         let (saved, locked) = read_saved(&data_dir.join(FILE));
         let first_run = saved.is_none();
         let saved = saved.unwrap_or_default();
@@ -56,6 +64,7 @@ impl Store {
             games: saved.games,
             custom_titles: saved.custom_titles,
             emu_root,
+            app_dirs,
             locked,
         };
         if first_run {
@@ -135,12 +144,13 @@ impl Store {
 
     /// Fills in emulators that have no path yet; configured ones are left alone.
     fn detect_emulators(&mut self) {
-        let Some(root) = &self.emu_root else { return };
         for system in SYSTEMS {
             if self.settings.emulators.get(system.id).is_some_and(|p| !p.trim().is_empty()) {
                 continue;
             }
-            if let Some(exe) = find_file(root, system.emulator_exe, EMU_DEPTH) {
+            let bundles = cfg!(target_os = "macos");
+            let mut roots = self.emu_root.iter().chain(&self.app_dirs);
+            if let Some(exe) = roots.find_map(|root| find_file(root, system.emulator_exe, EMU_DEPTH, bundles)) {
                 self.settings.emulators.insert(system.id.to_string(), exe.to_string_lossy().into_owned());
             }
         }
@@ -237,7 +247,7 @@ impl Scan {
     fn walk(&mut self, dir: &Path, depth: usize) {
         let entries = fs::read_dir(dir).and_then(|entries| entries.collect::<Result<Vec<_>, _>>());
         let Ok(entries) = entries else {
-            self.unreadable.push(format!("{}\\", key(dir).trim_end_matches('\\')));
+            self.unreadable.push(format!("{}{MAIN_SEPARATOR}", key(dir).trim_end_matches(MAIN_SEPARATOR)));
             return;
         };
         // Guards against links that point back up the tree.
@@ -259,6 +269,10 @@ impl Scan {
                 }
                 continue;
             }
+            // macOS leaves a `._name` metadata file beside each file it copies to some drives.
+            if cfg!(target_os = "macos") && entry.file_name().to_string_lossy().starts_with("._") {
+                continue;
+            }
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else { continue };
             let Some(system) = SYSTEMS.iter().find(|s| s.extensions.iter().any(|x| x.eq_ignore_ascii_case(ext))) else {
                 continue;
@@ -276,7 +290,7 @@ fn normalize(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-/// Case-insensitive form of a path, as Windows compares them.
+/// Case-insensitive form of a path, as Windows and (by default) macOS compare them.
 fn key(path: &Path) -> String {
     normalize(path).to_string_lossy().to_lowercase()
 }
@@ -289,8 +303,9 @@ fn game_id(path: &Path) -> String {
     format!("{hash:016x}")
 }
 
-/// Shallowest match first.
-fn find_file(root: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+/// Shallowest match first. With `bundles`, a `.app` folder is not searched like any other:
+/// only the program of that name inside it can match.
+fn find_file(root: &Path, name: &str, depth: usize, bundles: bool) -> Option<PathBuf> {
     let mut level = vec![root.to_path_buf()];
     for _ in 0..=depth {
         let mut next = Vec::new();
@@ -300,7 +315,14 @@ fn find_file(root: &Path, name: &str, depth: usize) -> Option<PathBuf> {
             paths.sort();
             for path in paths {
                 if path.is_dir() {
-                    next.push(path);
+                    if bundles && crate::launch::is_bundle(&path) {
+                        let program = crate::launch::bundle_programs(&path).join(name);
+                        if program.is_file() {
+                            return Some(program);
+                        }
+                    } else {
+                        next.push(path);
+                    }
                 } else if path.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(name)) {
                     return Some(path);
                 }
@@ -386,7 +408,7 @@ mod tests {
             path
         }
         fn store(&self) -> Store {
-            Store::load_from(self.0.join("data"), Some(self.0.join("Emulators")))
+            Store::load_from(self.0.join("data"), Some(self.0.join("Emulators")), Vec::new())
         }
     }
 
@@ -396,6 +418,11 @@ mod tests {
         }
     }
 
+    /// The platform's program name for a system's emulator.
+    fn exe(id: &str) -> &'static str {
+        SYSTEMS.iter().find(|s| s.id == id).unwrap().emulator_exe
+    }
+
     fn titles(store: &Store) -> Vec<&str> {
         store.games.iter().map(|g| g.title.as_str()).collect()
     }
@@ -403,8 +430,8 @@ mod tests {
     #[test]
     fn first_run_detects_defaults_and_scans_recursively() {
         let t = Temp::new();
-        let mgba = t.file("Emulators/mGBA/mGBA.exe");
-        let melon = t.file("Emulators/melonDS/melonDS.exe");
+        let mgba = t.file(&format!("Emulators/mGBA/{}", exe("gba")));
+        let melon = t.file(&format!("Emulators/melonDS/{}", exe("ds")));
         t.file("Emulators/roms/Pokemon - Emerald Version (USA, Europe).gba");
         t.file("Emulators/roms/Pokemon - Emerald Version (USA, Europe).sav");
         t.file("Emulators/roms/ds/deeper/Pokemon - White Version 2 (USA, Europe) (NDSi Enhanced).NDS");
@@ -429,10 +456,10 @@ mod tests {
     #[test]
     fn new_emulator_found_on_rescan_and_configured_one_kept() {
         let t = Temp::new();
-        t.file("Emulators/mGBA/mGBA.exe");
+        t.file(&format!("Emulators/mGBA/{}", exe("gba")));
         let mut s = t.store();
         s.settings.emulators.insert("gba".into(), "D:\\mine\\mGBA.exe".into());
-        let ryujinx = t.file("Emulators/ryubing/publish/Ryujinx.exe");
+        let ryujinx = t.file(&format!("Emulators/ryubing/publish/{}", exe("switch")));
         s.rescan().unwrap();
         assert_eq!(s.settings.emulators["switch"], ryujinx.to_string_lossy());
         assert_eq!(s.settings.emulators["gba"], "D:\\mine\\mGBA.exe");
@@ -554,7 +581,7 @@ mod tests {
     #[test]
     fn three_ds_games_and_emulator_are_found() {
         let t = Temp::new();
-        let azahar = t.file("Emulators/Azahar/azahar.exe");
+        let azahar = t.file(&format!("Emulators/Azahar/{}", exe("3ds")));
         for name in ["a.3ds", "b.cci", "c.CXI", "d.zcci", "e.zcxi", "f.3dsx", "installer.cia"] {
             t.file(&format!("Emulators/roms/{name}"));
         }
@@ -562,6 +589,38 @@ mod tests {
         assert_eq!(titles(&s), ["a", "b", "c", "d", "e", "f"]);
         assert!(s.games.iter().all(|g| g.system == "3ds"));
         assert_eq!(s.settings.emulators["3ds"], azahar.to_string_lossy());
+    }
+
+    #[test]
+    fn mac_metadata_files_are_not_games() {
+        let t = Temp::new();
+        t.file("Emulators/roms/Game.gba");
+        t.file("Emulators/roms/._Game.gba");
+        // Only macOS hides it; elsewhere it is listed as before.
+        let expected: &[&str] = if cfg!(target_os = "macos") { &["Game"] } else { &[". Game", "Game"] };
+        assert_eq!(titles(&t.store()), expected);
+    }
+
+    #[test]
+    fn finds_programs_inside_app_bundles() {
+        let t = Temp::new();
+        let inner = t.file("Apps/Emulators/mGBA.app/Contents/MacOS/mGBA");
+        t.file("Apps/Other.app/Contents/Resources/melonDS");
+        let apps = t.0.join("Apps");
+        assert_eq!(find_file(&apps, "mGBA", EMU_DEPTH, true), Some(inner));
+        assert_eq!(find_file(&apps, "melonDS", EMU_DEPTH + 3, true), None, "only a bundle's program can match");
+        assert_eq!(find_file(&apps, "mGBA", EMU_DEPTH, false), None, "an ordinary folder is too deep here");
+    }
+
+    #[test]
+    fn emulators_folder_is_preferred_over_applications() {
+        let t = Temp::new();
+        let own = t.file(&format!("Emulators/{}", exe("gba")));
+        t.file(&format!("Apps/{}", exe("gba")));
+        let installed = t.file(&format!("Apps/{}", exe("ds")));
+        let s = Store::load_from(t.0.join("data"), Some(t.0.join("Emulators")), vec![t.0.join("Apps")]);
+        assert_eq!(s.settings.emulators["gba"], own.to_string_lossy());
+        assert_eq!(s.settings.emulators["ds"], installed.to_string_lossy());
     }
 
     #[test]
