@@ -59,8 +59,16 @@ impl Drop for PanicGuard {
     }
 }
 
-/// Downloads box art, in the background, for games that have none.
-pub fn fetch_missing(app: AppHandle) {
+/// Downloads box art, in the background, for games that have none. `retry` also asks again
+/// for those the server had nothing for.
+pub fn fetch_missing(app: AppHandle, retry: bool) {
+    if retry {
+        let state = app.state::<crate::AppState>();
+        let cleared = retry_missing(&mut state.lock().unwrap());
+        if let Err(e) = cleared {
+            eprintln!("missing covers not cleared: {e}");
+        }
+    }
     if !begin(&RUN) {
         return;
     }
@@ -85,7 +93,7 @@ fn jobs(store: &Store) -> Vec<Job> {
     store
         .games
         .iter()
-        .filter(|g| !g.custom_cover)
+        .filter(|g| !g.custom_cover && !g.cover_missing)
         .filter(|g| g.cover.as_ref().is_none_or(|c| !Path::new(c).is_file()))
         .filter_map(|g| {
             let libretro = SYSTEMS.iter().find(|s| s.id == g.system)?.libretro_name?;
@@ -96,20 +104,35 @@ fn jobs(store: &Store) -> Vec<Job> {
 }
 
 fn run_pass(app: &AppHandle) {
+    let mut remote = Remote::new();
+    let state = app.state::<crate::AppState>();
+    download(&state, |job| remote.boxart(job.libretro, &job.stem), |id| emit_updated(app, id));
+}
+
+/// One pass over the games without a cover. `lookup` returns `Ok(None)` only when there is no
+/// art for the game, which is remembered; an `Err` is not.
+fn download(
+    state: &Mutex<Store>,
+    mut lookup: impl FnMut(&Job) -> Result<Option<Vec<u8>>, String>,
+    updated: impl Fn(&str),
+) {
     let (jobs, dir) = {
-        let state = app.state::<crate::AppState>();
         let store = state.lock().unwrap();
         (jobs(&store), store.data_dir.join("covers"))
     };
-    let mut remote = Remote::new();
     let mut failures = 0;
     for job in jobs {
-        let bytes = match remote.boxart(job.libretro, &job.stem) {
+        let bytes = match lookup(&job) {
             Ok(found) => {
                 failures = 0;
                 match found {
                     Some(b) => b,
-                    None => continue,
+                    None => {
+                        if let Err(e) = record_missing(&mut state.lock().unwrap(), &job.id) {
+                            eprintln!("missing cover for {} not recorded: {e}", job.stem);
+                        }
+                        continue;
+                    }
                 }
             }
             Err(e) => {
@@ -129,13 +152,9 @@ fn run_pass(app: &AppHandle) {
             eprintln!("cover for {} not saved: {e}", job.stem);
             continue;
         }
-        let applied = {
-            let state = app.state::<crate::AppState>();
-            let mut store = state.lock().unwrap();
-            apply_auto(&mut store, &job.id, &path)
-        };
+        let applied = apply_auto(&mut state.lock().unwrap(), &job.id, &path);
         match applied {
-            Ok(true) => emit_updated(app, &job.id),
+            Ok(true) => updated(&job.id),
             Ok(false) => {}
             Err(e) => eprintln!("cover for {} not recorded: {e}", job.stem),
         }
@@ -150,6 +169,21 @@ fn apply_auto(store: &mut Store, id: &str, path: &Path) -> Result<bool, String> 
     }
     store.save()?;
     Ok(true)
+}
+
+fn record_missing(store: &mut Store, id: &str) -> Result<(), String> {
+    let Some(game) = store.game(id) else { return Ok(()) };
+    game.cover_missing = true;
+    store.save()
+}
+
+/// Forgets which games had no art.
+fn retry_missing(store: &mut Store) -> Result<(), String> {
+    if !store.games.iter().any(|g| g.cover_missing) {
+        return Ok(());
+    }
+    store.games.iter_mut().for_each(|g| g.cover_missing = false);
+    store.save()
 }
 
 fn emit_updated(app: &AppHandle, id: &str) {
@@ -197,7 +231,12 @@ impl Remote {
         if !self.listings.contains_key(system) {
             let url = format!("{BASE_URL}/{}/Named_Boxarts/", encode(system));
             let page = self.get(&url)?.ok_or("no box art listing")?;
-            self.listings.insert(system, parse_listing(&String::from_utf8_lossy(&page)));
+            let names = parse_listing(&String::from_utf8_lossy(&page));
+            // An empty listing is some other page, not proof that the game has no art.
+            if names.is_empty() {
+                return Err("the box art listing was empty".into());
+            }
+            self.listings.insert(system, names);
         }
         match best_match(&name, &self.listings[system]) {
             Some(found) => self.get(&boxart_url(system, found)),
@@ -376,13 +415,14 @@ fn load_image(path: &Path) -> Result<DynamicImage, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Deletes a replaced custom thumbnail. Only touches files this module made.
-fn remove_custom(data_dir: &Path, id: &str, old: Option<String>) {
+/// Deletes a replaced custom thumbnail. Only touches files this module made. The name may carry
+/// another id than the game's now, if its ROM was moved.
+fn remove_custom(data_dir: &Path, old: Option<String>) {
     let Some(old) = old.map(PathBuf::from) else { return };
     let ours = old.parent() == Some(data_dir.join("covers").as_path())
         && old
             .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with(&format!("{}-custom-", safe_id(id))));
+            .is_some_and(|n| n.to_string_lossy().contains("-custom-"));
     if ours {
         let _ = std::fs::remove_file(old);
     }
@@ -405,7 +445,7 @@ fn set_custom(state: &Mutex<Store>, id: &str, source: &Path) -> Result<(), Strin
     let old = game.cover.replace(path.to_string_lossy().into_owned());
     game.custom_cover = true;
     store.save()?;
-    remove_custom(&data_dir, id, old);
+    remove_custom(&data_dir, old);
     Ok(())
 }
 
@@ -435,8 +475,9 @@ fn clear_cover(state: &Mutex<Store>, id: &str) -> Result<(), String> {
     let game = store.game(id).ok_or("Game not found")?;
     let old = game.cover.take();
     game.custom_cover = false;
+    game.cover_missing = false;
     store.save()?;
-    remove_custom(&data_dir, id, old);
+    remove_custom(&data_dir, old);
     Ok(())
 }
 
@@ -444,7 +485,7 @@ fn clear_cover(state: &Mutex<Store>, id: &str) -> Result<(), String> {
 pub fn reset(app: &AppHandle, id: &str) -> Result<(), String> {
     clear_cover(&app.state::<crate::AppState>(), id)?;
     emit_updated(app, id);
-    fetch_missing(app.clone());
+    fetch_missing(app.clone(), false);
     Ok(())
 }
 
@@ -482,7 +523,7 @@ mod tests {
     }
 
     fn store(dir: &Path) -> Store {
-        let mut s = Store::load(dir.to_path_buf());
+        let mut s = Store::load_from(dir.to_path_buf(), None, Vec::new());
         s.games = vec![Game {
             id: "g1".into(),
             file_name: "A.gba".into(),
@@ -573,6 +614,42 @@ mod tests {
         state.lock().unwrap().games[0].system = "switch".into();
         state.lock().unwrap().games[0].cover = None;
         assert!(jobs(&state.lock().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_game_with_no_art_is_not_asked_for_again_until_a_retry() {
+        let t = Temp::new("missing");
+        let state = Mutex::new(store(&t.0));
+        download(&state, |_| Ok(None), |_| panic!("nothing was downloaded"));
+        assert!(jobs(&state.lock().unwrap()).is_empty());
+        let saved = Store::load(t.0.clone());
+        assert!(saved.games[0].cover_missing, "remembered after a restart");
+
+        retry_missing(&mut state.lock().unwrap()).unwrap();
+        assert_eq!(jobs(&state.lock().unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn a_network_error_is_not_remembered() {
+        let t = Temp::new("offline");
+        let state = Mutex::new(store(&t.0));
+        download(&state, |_| Err("offline".into()), |_| panic!("nothing was downloaded"));
+        assert_eq!(jobs(&state.lock().unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn resetting_a_cover_asks_again_and_a_moved_custom_cover_is_deleted() {
+        let t = Temp::new("moved");
+        let source = t.0.join("pick.png");
+        png(&source, 10, 10);
+        let state = Mutex::new(store(&t.0));
+        set_custom(&state, "g1", &source).unwrap();
+        let cover = state.lock().unwrap().games[0].cover.clone().unwrap();
+        state.lock().unwrap().games[0].id = "g2".into();
+        state.lock().unwrap().games[0].cover_missing = true;
+        clear_cover(&state, "g2").unwrap();
+        assert!(!Path::new(&cover).exists() && source.exists());
+        assert_eq!(jobs(&state.lock().unwrap()).len(), 1);
     }
 
     #[test]

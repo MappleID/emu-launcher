@@ -1,10 +1,11 @@
 //! Scanning, settings and persistence.
-use crate::model::{Game, Library, Settings, SYSTEMS};
+use crate::model::{Game, Library, Settings, System, SYSTEMS};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FILE: &str = "library.json";
@@ -19,8 +20,12 @@ pub struct Store {
     pub games: Vec<Game>,
     /// Game id -> title typed by the user.
     custom_titles: BTreeMap<String, String>,
-    /// Where emulators are auto-detected.
+    /// Old id -> new id of games found to have moved since the launcher started.
+    moved: HashMap<String, String>,
+    /// The user's Emulators folder, where emulators and first-run ROMs are looked for.
     emu_root: Option<PathBuf>,
+    /// Further places emulators are auto-detected: the Applications folders on macOS.
+    app_dirs: Vec<PathBuf>,
     /// Set when the saved file could be neither read nor backed up, so it must not be replaced.
     locked: bool,
 }
@@ -42,11 +47,29 @@ struct SavedRef<'a> {
 
 impl Store {
     pub fn load(data_dir: PathBuf) -> Store {
-        let root = std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Documents").join("Emulators"));
-        Store::load_from(data_dir, root)
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        let root = home.as_ref().map(|home| home.join("Documents").join("Emulators"));
+        let app_dirs = if cfg!(target_os = "macos") {
+            [Some(PathBuf::from("/Applications")), home.map(|home| home.join("Applications"))].into_iter().flatten().collect()
+        } else {
+            Vec::new()
+        };
+        Store::open(data_dir, root, app_dirs)
     }
 
-    fn load_from(data_dir: PathBuf, emu_root: Option<PathBuf>) -> Store {
+    /// `open` followed by a scan.
+    #[cfg(test)]
+    pub(crate) fn load_from(data_dir: PathBuf, emu_root: Option<PathBuf>, app_dirs: Vec<PathBuf>) -> Store {
+        let mut store = Store::open(data_dir, emu_root, app_dirs);
+        if let Err(e) = store.rescan() {
+            eprintln!("library: {e}");
+        }
+        store
+    }
+
+    /// Reads the saved library without walking any folder, so a slow drive cannot delay the
+    /// window. The interface asks for a rescan as soon as it has started.
+    fn open(data_dir: PathBuf, emu_root: Option<PathBuf>, app_dirs: Vec<PathBuf>) -> Store {
         let (saved, locked) = read_saved(&data_dir.join(FILE));
         let first_run = saved.is_none();
         let saved = saved.unwrap_or_default();
@@ -55,16 +78,15 @@ impl Store {
             settings: saved.settings,
             games: saved.games,
             custom_titles: saved.custom_titles,
+            moved: HashMap::new(),
             emu_root,
+            app_dirs,
             locked,
         };
         if first_run {
             if let Some(roms) = store.emu_root.as_ref().map(|r| r.join("roms")).filter(|r| r.is_dir()) {
                 store.settings.rom_dirs.push(roms.to_string_lossy().into_owned());
             }
-        }
-        if let Err(e) = store.rescan() {
-            eprintln!("library: {e}");
         }
         store
     }
@@ -79,35 +101,97 @@ impl Store {
         write_atomic(&target, &json).map_err(|e| format!("Could not save {}: {e}", target.display()))
     }
 
-    pub fn rescan(&mut self) -> Result<(), String> {
-        self.detect_emulators();
+    /// Scans and merges in one go. The app uses `rescan`, which does not hold the lock meanwhile.
+    #[cfg(test)]
+    fn rescan(&mut self) -> Result<(), String> {
+        let scanned = self.request().run();
+        self.merge(scanned)
+    }
 
-        let mut scan = Scan::default();
-        for dir in &self.settings.rom_dirs {
-            if !dir.trim().is_empty() {
-                scan.walk(&normalize(Path::new(dir.trim())), ROM_DEPTH);
+    /// Copies what a scan needs, so that it can run without the store.
+    fn request(&self) -> Request {
+        let unset = |s: &&System| self.settings.emulators.get(s.id).is_none_or(|p| p.trim().is_empty());
+        Request {
+            rom_dirs: self.settings.rom_dirs.clone(),
+            emu_root: self.emu_root.clone(),
+            app_dirs: self.app_dirs.clone(),
+            wanted: SYSTEMS.iter().filter(unset).collect(),
+        }
+    }
+
+    /// Takes in the result of a scan. One made of other ROM folders than are set now is discarded.
+    fn merge(&mut self, scanned: Scanned) -> Result<(), String> {
+        let Scanned { rom_dirs, emulators, scan } = scanned;
+        if rom_dirs != self.settings.rom_dirs {
+            return Ok(());
+        }
+        // Configured emulators are left alone, including any set while scanning.
+        for (id, exe) in emulators {
+            let path = self.settings.emulators.entry(id.to_string()).or_default();
+            if path.trim().is_empty() {
+                *path = exe;
             }
         }
 
         let mut old: HashMap<String, Game> = self.games.drain(..).map(|g| (g.id.clone(), g)).collect();
         let mut games: Vec<Game> = Vec::new();
+        let mut new: Vec<usize> = Vec::new();
         for (id, found) in scan.games {
-            let mut game = old.remove(&id).unwrap_or_default();
+            let mut game = old.remove(&id).unwrap_or_else(|| {
+                new.push(games.len());
+                Game::default()
+            });
             game.id = id;
             game.file_name = found.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             game.path = found.path.to_string_lossy().into_owned();
             game.system = found.system.to_string();
+            game.size = found.size;
             games.push(game);
         }
-        // Keep what we knew about folders that could not be read.
-        games.extend(old.into_values().filter(|g| {
+        // Keep what we knew about folders that could not be read; the rest are gone.
+        let (unread, missing): (Vec<Game>, Vec<Game>) = old.into_values().partition(|g| {
             let path = key(Path::new(&g.path));
             scan.unreadable.iter().any(|dir| path.starts_with(dir.as_str()))
-        }));
+        });
+        self.adopt_moved(&mut games, &new, missing);
+        games.extend(unread);
 
         self.games = games;
         self.retitle();
         self.save()
+    }
+
+    /// Hands a missing game's play time, cover and title to a new one, when exactly one of each
+    /// has the same file name, system and size.
+    fn adopt_moved(&mut self, games: &mut [Game], new: &[usize], missing: Vec<Game>) {
+        let mark = |g: &Game| (g.file_name.to_lowercase(), g.system.clone(), g.size);
+        let mut gone: HashMap<_, Vec<Game>> = HashMap::new();
+        for game in missing.into_iter().filter(|g| g.size > 0) {
+            gone.entry(mark(&game)).or_default().push(game);
+        }
+        let mut arrived: HashMap<_, Vec<usize>> = HashMap::new();
+        for &i in new {
+            // Whatever is listed at an id now is what that id means; forget where it used to lead.
+            self.moved.remove(&games[i].id);
+            arrived.entry(mark(&games[i])).or_default().push(i);
+        }
+        for (mark, mut old) in gone {
+            let Some(&[i]) = arrived.get(&mark).map(Vec::as_slice) else { continue };
+            if old.len() != 1 {
+                continue;
+            }
+            let Some(old) = old.pop() else { continue };
+            let game = &mut games[i];
+            game.play_seconds = old.play_seconds;
+            game.last_played = old.last_played;
+            game.cover = old.cover;
+            game.custom_cover = old.custom_cover;
+            game.cover_missing = old.cover_missing;
+            self.moved.insert(old.id.clone(), game.id.clone());
+            if let Some(title) = self.custom_titles.remove(&old.id) {
+                self.custom_titles.insert(game.id.clone(), title);
+            }
+        }
     }
 
     /// An empty title restores the one derived from the file name.
@@ -129,21 +213,22 @@ impl Store {
         self.games.iter_mut().find(|g| g.id == id)
     }
 
-    pub fn library(&self) -> Library {
-        Library { games: self.games.clone(), settings: self.settings.clone() }
+    /// Like `game`, but also finds one whose file has moved since `id` was handed out.
+    pub fn moved_game(&mut self, id: &str) -> Option<&mut Game> {
+        let mut id = id;
+        // Bounded, in case a file moved back and forth.
+        for _ in 0..self.moved.len() {
+            if self.games.iter().any(|g| g.id == id) {
+                break;
+            }
+            let Some(next) = self.moved.get(id) else { break };
+            id = next;
+        }
+        self.games.iter_mut().find(|g| g.id == id)
     }
 
-    /// Fills in emulators that have no path yet; configured ones are left alone.
-    fn detect_emulators(&mut self) {
-        let Some(root) = &self.emu_root else { return };
-        for system in SYSTEMS {
-            if self.settings.emulators.get(system.id).is_some_and(|p| !p.trim().is_empty()) {
-                continue;
-            }
-            if let Some(exe) = find_file(root, system.emulator_exe, EMU_DEPTH) {
-                self.settings.emulators.insert(system.id.to_string(), exe.to_string_lossy().into_owned());
-            }
-        }
+    pub fn library(&self) -> Library {
+        Library { games: self.games.clone(), settings: self.settings.clone() }
     }
 
     /// Sets every title and sorts by it. Games of one system that would share a derived
@@ -170,6 +255,53 @@ impl Store {
             }
         }
         self.games.sort_by_cached_key(|g| (g.title.to_lowercase(), g.path.to_lowercase()));
+    }
+}
+
+/// Rescans the ROM folders, holding the lock only to copy the settings and to take in the result.
+pub fn rescan(state: &Mutex<Store>) -> Result<Library, String> {
+    let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
+    let request = lock().request();
+    let scanned = request.run();
+    let mut store = lock();
+    store.merge(scanned)?;
+    Ok(store.library())
+}
+
+struct Request {
+    rom_dirs: Vec<String>,
+    emu_root: Option<PathBuf>,
+    app_dirs: Vec<PathBuf>,
+    /// Systems with no emulator path yet.
+    wanted: Vec<&'static System>,
+}
+
+struct Scanned {
+    /// The ROM folders as they were set when the scan was asked for.
+    rom_dirs: Vec<String>,
+    /// Emulators found, as (system id, path).
+    emulators: Vec<(&'static str, String)>,
+    scan: Scan,
+}
+
+impl Request {
+    /// All the folder walking; needs no lock.
+    fn run(self) -> Scanned {
+        let bundles = cfg!(target_os = "macos");
+        let mut emulators = Vec::new();
+        for system in self.wanted {
+            let mut roots = self.emu_root.iter().chain(&self.app_dirs);
+            if let Some(exe) = roots.find_map(|root| find_file(root, system.emulator_exe, EMU_DEPTH, bundles)) {
+                emulators.push((system.id, exe.to_string_lossy().into_owned()));
+            }
+        }
+        let mut scan = Scan::default();
+        for dir in &self.rom_dirs {
+            if !dir.trim().is_empty() {
+                scan.walk(&normalize(Path::new(dir.trim())), ROM_DEPTH);
+            }
+        }
+        Scanned { rom_dirs: self.rom_dirs, emulators, scan }
     }
 }
 
@@ -223,6 +355,7 @@ fn is_switch_extra(file_name: &str) -> bool {
 struct Found {
     path: PathBuf,
     system: &'static str,
+    size: u64,
 }
 
 #[derive(Default)]
@@ -237,7 +370,7 @@ impl Scan {
     fn walk(&mut self, dir: &Path, depth: usize) {
         let entries = fs::read_dir(dir).and_then(|entries| entries.collect::<Result<Vec<_>, _>>());
         let Ok(entries) = entries else {
-            self.unreadable.push(format!("{}\\", key(dir).trim_end_matches('\\')));
+            self.unreadable.push(format!("{}{MAIN_SEPARATOR}", key(dir).trim_end_matches(MAIN_SEPARATOR)));
             return;
         };
         // Guards against links that point back up the tree.
@@ -247,16 +380,20 @@ impl Scan {
         for entry in entries {
             let path = entry.path();
             // `metadata` follows links, unlike `DirEntry::file_type`.
-            let is_dir = match fs::metadata(&path) {
-                Ok(meta) => meta.is_dir(),
+            let (is_dir, size) = match fs::metadata(&path) {
+                Ok(meta) => (meta.is_dir(), meta.len()),
                 // A broken link to a folder: treat it like an unreadable folder.
-                Err(_) if entry.file_type().is_ok_and(|t| t.is_symlink()) => true,
-                Err(_) => false,
+                Err(_) if entry.file_type().is_ok_and(|t| t.is_symlink()) => (true, 0),
+                Err(_) => (false, 0),
             };
             if is_dir {
                 if depth > 0 {
                     self.walk(&path, depth - 1);
                 }
+                continue;
+            }
+            // macOS leaves a `._name` metadata file beside each file it copies to some drives.
+            if cfg!(target_os = "macos") && entry.file_name().to_string_lossy().starts_with("._") {
                 continue;
             }
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else { continue };
@@ -266,7 +403,7 @@ impl Scan {
             if system.id == "switch" && is_switch_extra(&entry.file_name().to_string_lossy()) {
                 continue;
             }
-            self.games.insert(game_id(&path), Found { path, system: system.id });
+            self.games.insert(game_id(&path), Found { path, system: system.id, size });
         }
     }
 }
@@ -276,7 +413,7 @@ fn normalize(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-/// Case-insensitive form of a path, as Windows compares them.
+/// Case-insensitive form of a path, as Windows and (by default) macOS compare them.
 fn key(path: &Path) -> String {
     normalize(path).to_string_lossy().to_lowercase()
 }
@@ -289,8 +426,9 @@ fn game_id(path: &Path) -> String {
     format!("{hash:016x}")
 }
 
-/// Shallowest match first.
-fn find_file(root: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+/// Shallowest match first. With `bundles`, a `.app` folder is not searched like any other:
+/// only the program of that name inside it can match.
+fn find_file(root: &Path, name: &str, depth: usize, bundles: bool) -> Option<PathBuf> {
     let mut level = vec![root.to_path_buf()];
     for _ in 0..=depth {
         let mut next = Vec::new();
@@ -300,7 +438,14 @@ fn find_file(root: &Path, name: &str, depth: usize) -> Option<PathBuf> {
             paths.sort();
             for path in paths {
                 if path.is_dir() {
-                    next.push(path);
+                    if bundles && crate::launch::is_bundle(&path) {
+                        let program = crate::launch::bundle_programs(&path).join(name);
+                        if program.is_file() {
+                            return Some(program);
+                        }
+                    } else {
+                        next.push(path);
+                    }
                 } else if path.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(name)) {
                     return Some(path);
                 }
@@ -386,7 +531,7 @@ mod tests {
             path
         }
         fn store(&self) -> Store {
-            Store::load_from(self.0.join("data"), Some(self.0.join("Emulators")))
+            Store::load_from(self.0.join("data"), Some(self.0.join("Emulators")), Vec::new())
         }
     }
 
@@ -396,6 +541,11 @@ mod tests {
         }
     }
 
+    /// The platform's program name for a system's emulator.
+    fn exe(id: &str) -> &'static str {
+        SYSTEMS.iter().find(|s| s.id == id).unwrap().emulator_exe
+    }
+
     fn titles(store: &Store) -> Vec<&str> {
         store.games.iter().map(|g| g.title.as_str()).collect()
     }
@@ -403,8 +553,8 @@ mod tests {
     #[test]
     fn first_run_detects_defaults_and_scans_recursively() {
         let t = Temp::new();
-        let mgba = t.file("Emulators/mGBA/mGBA.exe");
-        let melon = t.file("Emulators/melonDS/melonDS.exe");
+        let mgba = t.file(&format!("Emulators/mGBA/{}", exe("gba")));
+        let melon = t.file(&format!("Emulators/melonDS/{}", exe("ds")));
         t.file("Emulators/roms/Pokemon - Emerald Version (USA, Europe).gba");
         t.file("Emulators/roms/Pokemon - Emerald Version (USA, Europe).sav");
         t.file("Emulators/roms/ds/deeper/Pokemon - White Version 2 (USA, Europe) (NDSi Enhanced).NDS");
@@ -429,10 +579,10 @@ mod tests {
     #[test]
     fn new_emulator_found_on_rescan_and_configured_one_kept() {
         let t = Temp::new();
-        t.file("Emulators/mGBA/mGBA.exe");
+        t.file(&format!("Emulators/mGBA/{}", exe("gba")));
         let mut s = t.store();
         s.settings.emulators.insert("gba".into(), "D:\\mine\\mGBA.exe".into());
-        let ryujinx = t.file("Emulators/ryubing/publish/Ryujinx.exe");
+        let ryujinx = t.file(&format!("Emulators/ryubing/publish/{}", exe("switch")));
         s.rescan().unwrap();
         assert_eq!(s.settings.emulators["switch"], ryujinx.to_string_lossy());
         assert_eq!(s.settings.emulators["gba"], "D:\\mine\\mGBA.exe");
@@ -503,6 +653,168 @@ mod tests {
         assert!(s.games.is_empty());
     }
 
+    /// A store with one played, renamed game that has its own cover.
+    fn played(t: &Temp, rel: &str) -> Store {
+        t.file(rel);
+        let mut s = t.store();
+        let id = s.games[0].id.clone();
+        let g = s.game(&id).unwrap();
+        (g.play_seconds, g.last_played, g.custom_cover) = (60, Some(5), true);
+        g.cover = Some("c.png".into());
+        s.rename(&id, "Mine").unwrap();
+        s
+    }
+
+    fn user_data(g: &Game) -> (&str, u64, Option<u64>, Option<&str>, bool) {
+        (&g.title, g.play_seconds, g.last_played, g.cover.as_deref(), g.custom_cover)
+    }
+
+    #[test]
+    fn a_moved_game_keeps_its_data() {
+        let t = Temp::new();
+        let mut s = played(&t, "Emulators/roms/Game.gba");
+        let old = (s.games[0].id.clone(), s.games[0].path.clone());
+        let to = t.file("Emulators/roms/sub/Game.gba");
+        fs::remove_file(&old.1).unwrap();
+        s.rescan().unwrap();
+        assert_eq!(s.games.len(), 1);
+        assert_eq!(s.games[0].path, to.to_string_lossy());
+        assert_ne!(s.games[0].id, old.0);
+        assert_eq!(user_data(&s.games[0]), ("Mine", 60, Some(5), Some("c.png"), true));
+        assert!(!s.custom_titles.contains_key(&old.0));
+        assert_eq!(user_data(&t.store().games[0]), ("Mine", 60, Some(5), Some("c.png"), true));
+    }
+
+    #[test]
+    fn an_old_id_still_finds_a_game_after_moves() {
+        let t = Temp::new();
+        let mut s = played(&t, "Emulators/roms/Game.gba");
+        let first = s.games[0].id.clone();
+        for to in ["Emulators/roms/a/Game.gba", "Emulators/roms/b/Game.gba", "Emulators/roms/Game.gba"] {
+            let from = s.games[0].path.clone();
+            t.file(to);
+            fs::remove_file(from).unwrap();
+            s.rescan().unwrap();
+            let now = s.games[0].id.clone();
+            assert_eq!(s.moved_game(&first).map(|g| g.id.clone()), Some(now), "{to}");
+        }
+        assert!(s.moved_game("nope").is_none());
+    }
+
+    #[test]
+    fn a_new_file_at_an_old_path_ends_the_trail() {
+        let t = Temp::new();
+        let mut s = played(&t, "Emulators/roms/Game.gba");
+        let (first, path) = (s.games[0].id.clone(), s.games[0].path.clone());
+        t.file("Emulators/roms/sub/Game.gba");
+        fs::remove_file(&path).unwrap();
+        s.rescan().unwrap();
+        // A different file takes the old place, then goes again.
+        fs::write(&path, b"another game").unwrap();
+        s.rescan().unwrap();
+        fs::remove_file(&path).unwrap();
+        s.rescan().unwrap();
+        assert_eq!(s.games.len(), 1);
+        assert!(s.moved_game(&first).is_none());
+    }
+
+    #[test]
+    fn a_game_moved_to_a_newly_chosen_folder_keeps_its_data() {
+        let t = Temp::new();
+        let mut s = played(&t, "Emulators/roms/Game.gba");
+        fs::remove_dir_all(t.0.join("Emulators").join("roms")).unwrap();
+        t.file("elsewhere/Game.gba");
+        s.settings.rom_dirs = vec![t.0.join("elsewhere").to_string_lossy().into_owned()];
+        s.rescan().unwrap();
+        assert_eq!(user_data(&s.games[0]), ("Mine", 60, Some(5), Some("c.png"), true));
+    }
+
+    #[test]
+    fn doubtful_moves_are_not_guessed() {
+        let fresh = ("Game", 0, None, None, false);
+        // Two new games could be the missing one.
+        let t = Temp::new();
+        let mut s = played(&t, "Emulators/roms/Game.gba");
+        fs::remove_file(s.games[0].path.clone()).unwrap();
+        t.file("Emulators/roms/a/Game.gba");
+        t.file("Emulators/roms/b/Game.gba");
+        s.rescan().unwrap();
+        assert!(s.games.len() == 2 && s.games.iter().all(|g| user_data(g) == fresh));
+
+        // Two missing games could be the new one.
+        let t = Temp::new();
+        t.file("Emulators/roms/a/Game.gba");
+        let mut s = played(&t, "Emulators/roms/b/Game.gba");
+        for game in s.games.clone() {
+            s.game(&game.id).unwrap().play_seconds = 60;
+            fs::remove_file(game.path).unwrap();
+        }
+        t.file("Emulators/roms/c/Game.gba");
+        s.rescan().unwrap();
+        assert_eq!(user_data(&s.games[0]), fresh);
+
+        // Another size, or another name.
+        for (name, bytes) in [("Game.gba", "longer"), ("Other.gba", "x")] {
+            let t = Temp::new();
+            let mut s = played(&t, "Emulators/roms/Game.gba");
+            fs::remove_file(s.games[0].path.clone()).unwrap();
+            fs::write(t.file(&format!("Emulators/roms/sub/{name}")), bytes).unwrap();
+            s.rescan().unwrap();
+            assert_eq!((s.games[0].play_seconds, s.games[0].cover.clone()), (0, None), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_lock_free_rescan_merges_and_saves() {
+        let t = Temp::new();
+        let state = Mutex::new(t.store());
+        t.file("Emulators/roms/Game.gba");
+        let mgba = t.file(&format!("Emulators/mGBA/{}", exe("gba")));
+        state.lock().unwrap().settings.rom_dirs = vec![t.0.join("Emulators").join("roms").to_string_lossy().into_owned()];
+        let library = rescan(&state).unwrap();
+        assert_eq!(library.games.len(), 1);
+        assert_eq!(library.settings.emulators["gba"], mgba.to_string_lossy());
+        assert_eq!(t.store().games.len(), 1);
+    }
+
+    #[test]
+    fn a_scan_of_folders_no_longer_set_is_discarded() {
+        let t = Temp::new();
+        t.file("Emulators/roms/Game.gba");
+        let mut s = t.store();
+        t.file("Emulators/roms/Another.gba");
+        let stale = s.request().run();
+        s.settings.rom_dirs.push(t.0.join("more").to_string_lossy().into_owned());
+        s.merge(stale).unwrap();
+        assert_eq!(titles(&s), ["Game"]);
+        let current = s.request().run();
+        s.merge(current).unwrap();
+        assert_eq!(titles(&s), ["Another", "Game"]);
+    }
+
+    #[test]
+    fn changes_made_during_a_scan_survive_the_merge() {
+        let t = Temp::new();
+        let mut s = played(&t, "Emulators/roms/Game.gba");
+        t.file(&format!("Emulators/mGBA/{}", exe("gba")));
+        let scanned = s.request().run();
+        s.games[0].play_seconds = 90;
+        s.settings.emulators.insert("gba".into(), "mine".into());
+        s.merge(scanned).unwrap();
+        assert_eq!(s.games[0].play_seconds, 90);
+        assert_eq!(s.settings.emulators["gba"], "mine");
+    }
+
+    #[test]
+    fn opening_the_library_walks_no_folders() {
+        let t = Temp::new();
+        t.file("Emulators/roms/Game.gba");
+        t.file(&format!("Emulators/mGBA/{}", exe("gba")));
+        let s = Store::open(t.0.join("data"), Some(t.0.join("Emulators")), Vec::new());
+        assert!(s.games.is_empty() && s.settings.emulators.is_empty());
+        assert_eq!(s.settings.rom_dirs.len(), 1, "the first-run ROM folder is still chosen");
+    }
+
     #[test]
     fn duplicate_titles_get_distinguishing_tags() {
         let t = Temp::new();
@@ -554,7 +866,7 @@ mod tests {
     #[test]
     fn three_ds_games_and_emulator_are_found() {
         let t = Temp::new();
-        let azahar = t.file("Emulators/Azahar/azahar.exe");
+        let azahar = t.file(&format!("Emulators/Azahar/{}", exe("3ds")));
         for name in ["a.3ds", "b.cci", "c.CXI", "d.zcci", "e.zcxi", "f.3dsx", "installer.cia"] {
             t.file(&format!("Emulators/roms/{name}"));
         }
@@ -562,6 +874,38 @@ mod tests {
         assert_eq!(titles(&s), ["a", "b", "c", "d", "e", "f"]);
         assert!(s.games.iter().all(|g| g.system == "3ds"));
         assert_eq!(s.settings.emulators["3ds"], azahar.to_string_lossy());
+    }
+
+    #[test]
+    fn mac_metadata_files_are_not_games() {
+        let t = Temp::new();
+        t.file("Emulators/roms/Game.gba");
+        t.file("Emulators/roms/._Game.gba");
+        // Only macOS hides it; elsewhere it is listed as before.
+        let expected: &[&str] = if cfg!(target_os = "macos") { &["Game"] } else { &[". Game", "Game"] };
+        assert_eq!(titles(&t.store()), expected);
+    }
+
+    #[test]
+    fn finds_programs_inside_app_bundles() {
+        let t = Temp::new();
+        let inner = t.file("Apps/Emulators/mGBA.app/Contents/MacOS/mGBA");
+        t.file("Apps/Other.app/Contents/Resources/melonDS");
+        let apps = t.0.join("Apps");
+        assert_eq!(find_file(&apps, "mGBA", EMU_DEPTH, true), Some(inner));
+        assert_eq!(find_file(&apps, "melonDS", EMU_DEPTH + 3, true), None, "only a bundle's program can match");
+        assert_eq!(find_file(&apps, "mGBA", EMU_DEPTH, false), None, "an ordinary folder is too deep here");
+    }
+
+    #[test]
+    fn emulators_folder_is_preferred_over_applications() {
+        let t = Temp::new();
+        let own = t.file(&format!("Emulators/{}", exe("gba")));
+        t.file(&format!("Apps/{}", exe("gba")));
+        let installed = t.file(&format!("Apps/{}", exe("ds")));
+        let s = Store::load_from(t.0.join("data"), Some(t.0.join("Emulators")), vec![t.0.join("Apps")]);
+        assert_eq!(s.settings.emulators["gba"], own.to_string_lossy());
+        assert_eq!(s.settings.emulators["ds"], installed.to_string_lossy());
     }
 
     #[test]

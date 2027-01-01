@@ -64,7 +64,11 @@
     fetch_covers: () => null,
     open_mods: () => null,
     save_settings: ({ settings }) => { library.settings = settings; return copy(); },
-    rename_game: ({ id, title }) => { find(id).title = title; return copy(); },
+    rename_game: ({ id, title }) => {
+      const g = find(id);
+      g.title = title || g.file_name.replace(/\.[^.]+$/, '');
+      return copy();
+    },
     set_cover: copy,
     reset_cover: ({ id }) => { find(id).cover = null; return copy(); },
     launch_game: ({ id }) => new Promise((resolve, reject) => setTimeout(() => {

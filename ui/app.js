@@ -7,6 +7,7 @@
   const TABS = ['all', 'gba', 'ds', '3ds', 'switch'];
   const SYSTEM_NAMES = { gba: 'Game Boy Advance', ds: 'Nintendo DS', '3ds': 'Nintendo 3DS', switch: 'Switch' };
   const SHORT_NAMES = { all: 'All', gba: 'GBA', ds: 'DS', '3ds': '3DS', switch: 'Switch' };
+  const MAC = /^Mac/.test(navigator.platform);
 
   const scroller = $('scroller');
   const search = $('search');
@@ -28,12 +29,15 @@
   let appliedNumber = 0;
 
   // Runs a command that returns a Library; a slow older reply never replaces a newer one.
+  // What such a reply changed (a scan's finds, say) is fetched afresh instead.
   async function libraryCommand(name, args) {
     const number = ++requestNumber;
     const library = await invoke(name, args);
     if (number > appliedNumber) {
       appliedNumber = number;
       apply(library);
+    } else if (name !== 'get_library') {
+      await libraryCommand('get_library').catch(e => toast(String(e)));
     }
     return library;
   }
@@ -48,19 +52,22 @@
   }
 
   const knownIds = () => new Set(games.map(g => g.id));
-  const fetchCovers = () => invoke('fetch_covers').catch(e => toast(`Could not fetch covers: ${e}`));
+  // `retry` also asks again for art that was not found before.
+  const fetchCovers = (retry = false) => invoke('fetch_covers', { retry }).catch(e => toast(`Could not fetch covers: ${e}`));
 
   let scanning = null;
   let coversWanted = false;
-  function rescan({ covers = false } = {}) {
+  let retryWanted = false;
+  function rescan({ covers = false, retry = false } = {}) {
     // A request made while a scan is in flight still gets its covers fetched.
     coversWanted ||= covers;
+    retryWanted ||= retry;
     if (scanning) return scanning;
     const before = knownIds();
     $('rescan').classList.add('busy');
     scanning = libraryCommand('rescan')
       .then(library => {
-        if (coversWanted || library.games.some(g => !before.has(g.id))) fetchCovers();
+        if (coversWanted || library.games.some(g => !before.has(g.id))) fetchCovers(retryWanted);
       })
       .catch(e => {
         if (!loaded) { loadError = String(e); render(); }
@@ -69,6 +76,7 @@
       .finally(() => {
         scanning = null;
         coversWanted = false;
+        retryWanted = false;
         $('rescan').classList.remove('busy');
         // The empty state depends on whether a scan is running.
         if (!games.length) render();
@@ -467,8 +475,8 @@
 
   $('rename-form').addEventListener('submit', async event => {
     event.preventDefault();
+    // An empty title restores the one from the file name.
     const title = $('rename-input').value.trim();
-    if (!title) { $('rename-error').textContent = 'Enter a title.'; return; }
     try {
       await libraryCommand('rename_game', { id: renameId, title });
       renameDialog.close();
@@ -561,6 +569,8 @@
       $('settings-save').disabled = false;
     }
   });
+  $('settings-cancel').addEventListener('click', () => settingsDialog.close());
+
   // ---------- Input ----------
 
   scroller.addEventListener('click', event => {
@@ -596,7 +606,7 @@
   });
   search.addEventListener('input', searchChanged);
   $('search-clear').addEventListener('click', () => { clearSearch(); search.focus(); });
-  $('rescan').addEventListener('click', () => rescan({ covers: true }));
+  $('rescan').addEventListener('click', () => rescan({ covers: true, retry: true }));
   $('open-settings').addEventListener('click', openSettings);
   $('empty-action').addEventListener('click', () => emptyAction?.());
 
@@ -639,13 +649,13 @@
     if (!menuLayer.hidden) return menuKey(event);
     if (renameDialog.open || settingsDialog.open) return;
 
-    if (event.ctrlKey && !event.altKey) {
+    if ((MAC ? event.metaKey : event.ctrlKey) && !event.altKey) {
       const next = TABS[Number(key) - 1];
       if (next) { event.preventDefault(); setTab(next); }
       else if (key.toLowerCase() === 'f') { event.preventDefault(); search.select(); }
       return;
     }
-    if (event.altKey || event.metaKey) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
 
     const inSearch = event.target === search;
     const onCard = !!event.target.closest?.('.card');
@@ -686,12 +696,37 @@
   window.addEventListener('resize', () => { closeMenu(); render(); });
   scroller.addEventListener('wheel', closeMenu, { passive: true });
 
+  // ---------- Mac wording ----------
+
+  if (MAC) {
+    document.querySelectorAll('.tab').forEach(b => { b.title = b.title.replace('Ctrl+', 'Cmd+'); });
+    // F2 is a hardware key on Mac keyboards unless fn is held.
+    document.querySelector('.hints').innerHTML = '<kbd>Return</kbd> Play <kbd>fn F2</kbd> Rename';
+    const apps = { gba: 'mGBA.app', ds: 'melonDS.app', '3ds': 'Azahar.app (Azahar)', switch: 'Ryujinx.app (Ryubing)' };
+    emulatorInputs.forEach(i => { i.placeholder = `Full path to ${apps[i.dataset.emulator]}`; });
+  }
+
+  // ---------- Gamepad ----------
+
+  // What gamepad.js drives.
+  window.LAUNCHER = {
+    tabs: TABS,
+    tab: () => tab,
+    // A game is starting or running, or the cover file dialog may be open.
+    busy: () => running.size > 0 || coverBusy,
+    selectedGame,
+    selectedCard: () => cardFor(selected),
+    menuItems,
+    move, launch, setTab, openMenu, closeMenu, openSettings, clearSearch,
+  };
+
   // ---------- Start ----------
 
   async function listen() {
     await backend.event.listen('game-exited', ({ payload }) => {
       running.delete(payload.id);
-      if (payload.error) toast(payload.error);
+      // Kept until dismissed: it may have just brought the window back from the tray.
+      if (payload.error) toast(payload.error, { keep: true });
       render();
       refreshSoon();
     });

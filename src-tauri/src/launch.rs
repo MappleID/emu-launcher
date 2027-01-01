@@ -1,12 +1,26 @@
 //! Starting emulators: one game at a time, with play time recorded when it closes.
+use crate::library::Store;
 use crate::model::{Game, System, SYSTEMS};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// The game being played, until its play time has been recorded.
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+struct Session {
+    id: String,
+    started: Instant,
+}
+
+/// Whether a game is starting or running.
+pub fn is_running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
 
 /// An exit sooner than this is reported as a failed start.
 const QUICK_EXIT: Duration = Duration::from_secs(2);
@@ -43,6 +57,34 @@ fn emulator_name(system: &System) -> &'static str {
     }
 }
 
+/// Whether `path` is named like a macOS application bundle.
+pub(crate) fn is_bundle(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))
+}
+
+/// The folder of a bundle that holds its programs.
+pub(crate) fn bundle_programs(bundle: &Path) -> PathBuf {
+    bundle.join("Contents").join("MacOS")
+}
+
+/// The program to run for a `.app` bundle: the one called `name`, else the only one there is.
+/// Any other path is returned as it is.
+fn resolve_bundle(path: PathBuf, name: &str) -> PathBuf {
+    if !is_bundle(&path) || !path.is_dir() {
+        return path;
+    }
+    let programs = bundle_programs(&path);
+    let named = programs.join(name);
+    if named.is_file() {
+        return named;
+    }
+    let mut files = std::fs::read_dir(programs).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file());
+    match (files.next(), files.next()) {
+        (Some(only), None) => only,
+        _ => path,
+    }
+}
+
 /// Checks everything needed to start `game`; `emulator` is the configured exe path, if any.
 fn validate(game: &Game, emulator: Option<&str>) -> Result<(&'static System, PathBuf, PathBuf), String> {
     let system = SYSTEMS
@@ -58,6 +100,7 @@ fn validate(game: &Game, emulator: Option<&str>) -> Result<(&'static System, Pat
         }
         None => return Err(format!("{name} is not set up yet. Set its location in Settings.")),
     };
+    let emulator = if cfg!(target_os = "macos") { resolve_bundle(emulator, system.emulator_exe) } else { emulator };
     if !emulator.is_file() {
         return Err(format!("{name} was not found at {}. Check its location in Settings.", emulator.display()));
     }
@@ -121,6 +164,31 @@ fn record(game: &mut Game, played: Duration, now: u64) {
     game.last_played = Some(now);
 }
 
+/// Records the session's play time and saves, once: later calls do nothing. `played` defaults to
+/// the time since the start. The session stays locked until the save is done, so that quitting
+/// cannot cut it off.
+fn finish(session: &Mutex<Option<Session>>, store: &Mutex<Store>, played: Option<Duration>) -> Result<(), String> {
+    let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Session { id, started }) = session.take() else { return Ok(()) };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+    // The file may have moved while the game was running.
+    let Some(game) = store.moved_game(&id) else {
+        return Err("The game is no longer in the library.".into());
+    };
+    record(game, played.unwrap_or_else(|| started.elapsed()), now);
+    store.save()
+}
+
+/// Saves the time played so far, if a game is running. For when the launcher quits first.
+pub fn save_session(app: &AppHandle) {
+    if let Some(state) = app.try_state::<crate::AppState>() {
+        if let Err(e) = finish(&SESSION, &state, None) {
+            eprintln!("launch: could not save play time: {e}");
+        }
+    }
+}
+
 pub fn launch(app: AppHandle, id: String) -> Result<(), String> {
     // Copy what is needed so the lock is not held while checking files or spawning.
     let (game, emulator) = {
@@ -133,24 +201,42 @@ pub fn launch(app: AppHandle, id: String) -> Result<(), String> {
         let emulator = store.settings.emulators.get(&game.system).cloned();
         (game, emulator)
     };
-    let (running, child, name) = start(&RUNNING, &game, emulator.as_deref())?;
+    let (running, child, name) = start(&RUNNING, &game, emulator.as_deref()).inspect_err(|_| {
+        // Closed to the tray while the start was failing: bring the window back to say why.
+        // Queued on the main thread, behind the close that may still be hiding it.
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !is_running() && crate::tray::is_hidden() {
+                crate::tray::show(&handle);
+            }
+        });
+    })?;
+    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(Session { id: id.clone(), started: Instant::now() });
 
     std::thread::spawn(move || {
         let (played, mut error) = wait(child, name);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        {
-            let state = app.state::<crate::AppState>();
-            let mut store = state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(game) = store.game(&id) {
-                record(game, played, now);
-                if let Err(e) = store.save() {
-                    error.get_or_insert(format!("Could not save play time: {e}"));
-                }
-            }
+        if let Err(e) = finish(&SESSION, &app.state::<crate::AppState>(), Some(played)) {
+            error.get_or_insert(format!("Could not save play time: {e}"));
         }
-        // Release before notifying, so the UI can launch again as soon as it hears.
-        drop(running);
-        let _ = app.emit("game-exited", Exited { id, error });
+        // On the main thread, so the window cannot be closed or shown halfway through.
+        let handle = app.clone();
+        let done = move || {
+            // Release before notifying, so the UI can launch again as soon as it hears.
+            drop(running);
+            let hidden = crate::tray::is_hidden();
+            if crate::tray::exit_after_game(hidden, error.is_some()) {
+                handle.exit(0);
+            } else {
+                // Closed to the tray, but there is something to tell.
+                if hidden {
+                    crate::tray::show(&handle);
+                }
+                let _ = handle.emit("game-exited", Exited { id, error });
+            }
+        };
+        if let Err(e) = app.run_on_main_thread(done) {
+            eprintln!("launch: could not report the end of the game: {e}");
+        }
     });
     Ok(())
 }
@@ -227,15 +313,54 @@ mod tests {
         assert!(error(&game("n64", &rom), Some(&exe)).contains("unsupported system"));
     }
 
-    #[test]
-    fn builds_argument_array_in_emulator_folder() {
-        let system = &SYSTEMS[0];
-        let exe = Path::new(r"C:\Emu Folder\mGBA.exe");
-        let rom = Path::new(r"D:\roms\A & B (USA) %x%.gba");
-        let command = build_command(system, exe, rom);
+    fn check_command(exe: &str, rom: &str, folder: &str) {
+        let (exe, rom) = (Path::new(exe), Path::new(rom));
+        let command = build_command(&SYSTEMS[0], exe, rom);
         assert_eq!(command.get_program(), exe.as_os_str());
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["-f".as_ref(), rom.as_os_str()]);
-        assert_eq!(command.get_current_dir(), Some(Path::new(r"C:\Emu Folder")));
+        assert_eq!(command.get_current_dir(), Some(Path::new(folder)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn builds_argument_array_in_emulator_folder() {
+        check_command(r"C:\Emu Folder\mGBA.exe", r"D:\roms\A & B (USA) %x%.gba", r"C:\Emu Folder");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builds_argument_array_in_emulator_folder() {
+        let folder = "/Applications/Emu Folder/mGBA.app/Contents/MacOS";
+        check_command(&format!("{folder}/mGBA"), "/Volumes/roms/A & B (USA) $x.gba", folder);
+    }
+
+    #[test]
+    fn resolves_an_app_bundle_to_the_program_inside() {
+        let t = Temp::new();
+        let app = t.0.join("mGBA.app");
+        let programs = bundle_programs(&app);
+        fs::create_dir_all(&programs).unwrap();
+        assert_eq!(resolve_bundle(app.clone(), "mGBA"), app, "an empty bundle stays as it is");
+        fs::write(programs.join("renamed"), b"").unwrap();
+        assert_eq!(resolve_bundle(app.clone(), "mGBA"), programs.join("renamed"));
+        fs::write(programs.join("helper"), b"").unwrap();
+        assert_eq!(resolve_bundle(app.clone(), "mGBA"), app, "two programs and neither is named");
+        fs::write(programs.join("mGBA"), b"").unwrap();
+        assert_eq!(resolve_bundle(app.clone(), "mGBA"), programs.join("mGBA"));
+        let plain = PathBuf::from(t.file("plain"));
+        assert_eq!(resolve_bundle(plain.clone(), "mGBA"), plain);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn accepts_an_app_bundle() {
+        let t = Temp::new();
+        let rom = t.file("a.gba");
+        let app = t.0.join("mGBA.app");
+        fs::create_dir_all(bundle_programs(&app)).unwrap();
+        fs::write(bundle_programs(&app).join("mGBA"), b"").unwrap();
+        let (_, emulator, _) = validate(&game("gba", &rom), app.to_str()).unwrap();
+        assert_eq!(emulator, bundle_programs(&app).join("mGBA"));
     }
 
     #[test]
@@ -284,19 +409,70 @@ mod tests {
         assert!(!FLAG.load(Ordering::SeqCst));
     }
 
-    fn cmd(args: &[&str]) -> Child {
-        Command::new("cmd").args(args).stdout(std::process::Stdio::null()).spawn().unwrap()
+    fn shell(script: &str) -> Child {
+        let (program, flag) = if cfg!(windows) { ("cmd", "/c") } else { ("sh", "-c") };
+        Command::new(program).args([flag, script]).stdout(std::process::Stdio::null()).spawn().unwrap()
     }
 
     #[test]
     fn reports_how_the_emulator_exited() {
-        let (_, failed) = wait(cmd(&["/c", "exit", "3"]), "mGBA");
+        let (_, failed) = wait(shell("exit 3"), "mGBA");
         assert!(failed.unwrap().contains("exit code 3"));
-        let (_, quick) = wait(cmd(&["/c", "exit", "0"]), "mGBA");
+        let (_, quick) = wait(shell("exit 0"), "mGBA");
         assert!(quick.unwrap().contains("right after starting"));
-        let (played, fine) = wait(cmd(&["/c", "ping -n 4 127.0.0.1"]), "mGBA");
+        let (played, fine) = wait(shell(if cfg!(windows) { "ping -n 4 127.0.0.1" } else { "sleep 3" }), "mGBA");
         assert!(played >= QUICK_EXIT);
         assert_eq!(fine, None);
+    }
+
+    #[test]
+    fn saves_the_session_once() {
+        let t = Temp::new();
+        let mut store = Store::load_from(t.0.join("data"), None, Vec::new());
+        store.games = vec![Game { id: "1".into(), play_seconds: 10, ..Game::default() }];
+        let store = Mutex::new(store);
+        let saved = || Store::load(t.0.join("data")).games[0].play_seconds;
+        let session = |ago: u64| {
+            let started = Instant::now().checked_sub(Duration::from_secs(ago)).unwrap();
+            Mutex::new(Some(Session { id: "1".into(), started }))
+        };
+
+        // Quitting during a game: the time so far is on disk, and the exit adds nothing.
+        let quit = session(5);
+        finish(&quit, &store, None).unwrap();
+        assert_eq!(saved(), 15);
+        finish(&quit, &store, Some(Duration::from_secs(100))).unwrap();
+        assert_eq!(saved(), 15);
+
+        // The emulator closing: the measured time is used.
+        finish(&session(50), &store, Some(Duration::from_secs(7))).unwrap();
+        assert_eq!(saved(), 22);
+
+        finish(&Mutex::new(None), &store, None).unwrap();
+        assert_eq!(saved(), 22);
+    }
+
+    #[test]
+    fn records_play_time_against_a_moved_game() {
+        let t = Temp::new();
+        let roms = t.0.join("roms");
+        fs::create_dir_all(roms.join("sub")).unwrap();
+        fs::write(roms.join("a.gba"), b"x").unwrap();
+        let mut store = Store::load_from(t.0.join("data"), None, Vec::new());
+        store.settings.rom_dirs = vec![roms.to_string_lossy().into_owned()];
+        let store = Mutex::new(store);
+        let id = crate::library::rescan(&store).unwrap().games[0].id.clone();
+        let session = || Mutex::new(Some(Session { id: id.clone(), started: Instant::now() }));
+
+        fs::rename(roms.join("a.gba"), roms.join("sub").join("a.gba")).unwrap();
+        crate::library::rescan(&store).unwrap();
+        finish(&session(), &store, Some(Duration::from_secs(9))).unwrap();
+        assert_eq!(Store::load(t.0.join("data")).games[0].play_seconds, 9);
+
+        // Gone altogether: said, not dropped in silence.
+        fs::remove_file(roms.join("sub").join("a.gba")).unwrap();
+        crate::library::rescan(&store).unwrap();
+        assert!(finish(&session(), &store, None).is_err());
     }
 
     #[test]
