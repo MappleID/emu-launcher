@@ -5,9 +5,18 @@
 ### Added
 - **Controller support:** move, play, open the game menu, switch tabs and use menus, dialogs and the theme window with a gamepad. Not yet tried with a real controller.
 - **macOS version (experimental):** a universal `.dmg` for macOS 13 or later, not notarized. Not tested on real hardware.
+- **Tray while playing:** closing the window during a game hides the launcher in the tray. The tray icon, opening the launcher again or the Mac Dock icon brings it back.
+- **One copy at a time:** opening the launcher again shows the running window.
+
+### Changed
+- Box art that is not found is no longer looked for at every start. Rescan tries again.
+- A ROM moved between two scans keeps its play time, cover and title.
 
 ### Fixed
 - The Cancel button in Settings did nothing.
+- Play time was lost if the launcher was closed during a game.
+- Saving an empty title now restores the file-name title.
+- The window no longer freezes while slow drives are scanned.
 
 ## v1.2 (2026-12-29)
 

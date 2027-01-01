@@ -1,12 +1,26 @@
 //! Starting emulators: one game at a time, with play time recorded when it closes.
+use crate::library::Store;
 use crate::model::{Game, System, SYSTEMS};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// The game being played, until its play time has been recorded.
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+struct Session {
+    id: String,
+    started: Instant,
+}
+
+/// Whether a game is starting or running.
+pub fn is_running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
 
 /// An exit sooner than this is reported as a failed start.
 const QUICK_EXIT: Duration = Duration::from_secs(2);
@@ -150,6 +164,31 @@ fn record(game: &mut Game, played: Duration, now: u64) {
     game.last_played = Some(now);
 }
 
+/// Records the session's play time and saves, once: later calls do nothing. `played` defaults to
+/// the time since the start. The session stays locked until the save is done, so that quitting
+/// cannot cut it off.
+fn finish(session: &Mutex<Option<Session>>, store: &Mutex<Store>, played: Option<Duration>) -> Result<(), String> {
+    let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Session { id, started }) = session.take() else { return Ok(()) };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+    // The file may have moved while the game was running.
+    let Some(game) = store.moved_game(&id) else {
+        return Err("The game is no longer in the library.".into());
+    };
+    record(game, played.unwrap_or_else(|| started.elapsed()), now);
+    store.save()
+}
+
+/// Saves the time played so far, if a game is running. For when the launcher quits first.
+pub fn save_session(app: &AppHandle) {
+    if let Some(state) = app.try_state::<crate::AppState>() {
+        if let Err(e) = finish(&SESSION, &state, None) {
+            eprintln!("launch: could not save play time: {e}");
+        }
+    }
+}
+
 pub fn launch(app: AppHandle, id: String) -> Result<(), String> {
     // Copy what is needed so the lock is not held while checking files or spawning.
     let (game, emulator) = {
@@ -162,24 +201,42 @@ pub fn launch(app: AppHandle, id: String) -> Result<(), String> {
         let emulator = store.settings.emulators.get(&game.system).cloned();
         (game, emulator)
     };
-    let (running, child, name) = start(&RUNNING, &game, emulator.as_deref())?;
+    let (running, child, name) = start(&RUNNING, &game, emulator.as_deref()).inspect_err(|_| {
+        // Closed to the tray while the start was failing: bring the window back to say why.
+        // Queued on the main thread, behind the close that may still be hiding it.
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !is_running() && crate::tray::is_hidden() {
+                crate::tray::show(&handle);
+            }
+        });
+    })?;
+    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(Session { id: id.clone(), started: Instant::now() });
 
     std::thread::spawn(move || {
         let (played, mut error) = wait(child, name);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        {
-            let state = app.state::<crate::AppState>();
-            let mut store = state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(game) = store.game(&id) {
-                record(game, played, now);
-                if let Err(e) = store.save() {
-                    error.get_or_insert(format!("Could not save play time: {e}"));
-                }
-            }
+        if let Err(e) = finish(&SESSION, &app.state::<crate::AppState>(), Some(played)) {
+            error.get_or_insert(format!("Could not save play time: {e}"));
         }
-        // Release before notifying, so the UI can launch again as soon as it hears.
-        drop(running);
-        let _ = app.emit("game-exited", Exited { id, error });
+        // On the main thread, so the window cannot be closed or shown halfway through.
+        let handle = app.clone();
+        let done = move || {
+            // Release before notifying, so the UI can launch again as soon as it hears.
+            drop(running);
+            let hidden = crate::tray::is_hidden();
+            if crate::tray::exit_after_game(hidden, error.is_some()) {
+                handle.exit(0);
+            } else {
+                // Closed to the tray, but there is something to tell.
+                if hidden {
+                    crate::tray::show(&handle);
+                }
+                let _ = handle.emit("game-exited", Exited { id, error });
+            }
+        };
+        if let Err(e) = app.run_on_main_thread(done) {
+            eprintln!("launch: could not report the end of the game: {e}");
+        }
     });
     Ok(())
 }
@@ -366,6 +423,56 @@ mod tests {
         let (played, fine) = wait(shell(if cfg!(windows) { "ping -n 4 127.0.0.1" } else { "sleep 3" }), "mGBA");
         assert!(played >= QUICK_EXIT);
         assert_eq!(fine, None);
+    }
+
+    #[test]
+    fn saves_the_session_once() {
+        let t = Temp::new();
+        let mut store = Store::load_from(t.0.join("data"), None, Vec::new());
+        store.games = vec![Game { id: "1".into(), play_seconds: 10, ..Game::default() }];
+        let store = Mutex::new(store);
+        let saved = || Store::load(t.0.join("data")).games[0].play_seconds;
+        let session = |ago: u64| {
+            let started = Instant::now().checked_sub(Duration::from_secs(ago)).unwrap();
+            Mutex::new(Some(Session { id: "1".into(), started }))
+        };
+
+        // Quitting during a game: the time so far is on disk, and the exit adds nothing.
+        let quit = session(5);
+        finish(&quit, &store, None).unwrap();
+        assert_eq!(saved(), 15);
+        finish(&quit, &store, Some(Duration::from_secs(100))).unwrap();
+        assert_eq!(saved(), 15);
+
+        // The emulator closing: the measured time is used.
+        finish(&session(50), &store, Some(Duration::from_secs(7))).unwrap();
+        assert_eq!(saved(), 22);
+
+        finish(&Mutex::new(None), &store, None).unwrap();
+        assert_eq!(saved(), 22);
+    }
+
+    #[test]
+    fn records_play_time_against_a_moved_game() {
+        let t = Temp::new();
+        let roms = t.0.join("roms");
+        fs::create_dir_all(roms.join("sub")).unwrap();
+        fs::write(roms.join("a.gba"), b"x").unwrap();
+        let mut store = Store::load_from(t.0.join("data"), None, Vec::new());
+        store.settings.rom_dirs = vec![roms.to_string_lossy().into_owned()];
+        let store = Mutex::new(store);
+        let id = crate::library::rescan(&store).unwrap().games[0].id.clone();
+        let session = || Mutex::new(Some(Session { id: id.clone(), started: Instant::now() }));
+
+        fs::rename(roms.join("a.gba"), roms.join("sub").join("a.gba")).unwrap();
+        crate::library::rescan(&store).unwrap();
+        finish(&session(), &store, Some(Duration::from_secs(9))).unwrap();
+        assert_eq!(Store::load(t.0.join("data")).games[0].play_seconds, 9);
+
+        // Gone altogether: said, not dropped in silence.
+        fs::remove_file(roms.join("sub").join("a.gba")).unwrap();
+        crate::library::rescan(&store).unwrap();
+        assert!(finish(&session(), &store, None).is_err());
     }
 
     #[test]

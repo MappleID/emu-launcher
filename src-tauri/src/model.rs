@@ -40,9 +40,13 @@ pub struct Game {
     pub path: String,
     /// A `System::id`.
     pub system: String,
+    /// Size of the game file in bytes; 0 if not known yet. Helps recognise a moved file.
+    pub size: u64,
     /// Absolute path of the thumbnail inside the app data folder.
     pub cover: Option<String>,
     pub custom_cover: bool,
+    /// The box art server had nothing for this game, so it is not asked again until a Rescan.
+    pub cover_missing: bool,
     /// Unix seconds.
     pub last_played: Option<u64>,
     pub play_seconds: u64,

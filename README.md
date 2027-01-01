@@ -68,12 +68,16 @@ Otherwise, open **Settings** and add your ROM folders and emulator paths (on a M
 | Move | Arrows, Home, End |
 | Search | Just type (Esc clears) |
 | Switch tabs | Ctrl+1 to Ctrl+5 |
-| Rename | F2 |
+| Rename (save an empty title to restore the original) | F2 |
 | Rename, change cover, open mod folder | Right-click |
 
 On a Mac, use Cmd instead of Ctrl, Return for Enter, and fn+F2 to rename.
 
-Titles come from file names, without the bracketed tags. GBA, DS and 3DS box art is downloaded from [libretro thumbnails](https://thumbnails.libretro.com), so [No-Intro](https://no-intro.org) style names work best. Switch games need your own cover.
+Closing the window while a game runs keeps the launcher in the system tray so it can still record play time. Click the tray icon, open the launcher again, or (on a Mac) click its Dock icon to get the window back. If it is still hidden when the game ends, the launcher exits, unless the emulator failed or play time could not be saved: then the window comes back with the error. **Quit** in the tray menu saves the time played so far and exits; the emulator stays open. With no game running, closing the window quits. Only one copy of the launcher runs at a time.
+
+Titles come from file names, without the bracketed tags. GBA, DS and 3DS box art is downloaded from [libretro thumbnails](https://thumbnails.libretro.com), so [No-Intro](https://no-intro.org) style names work best. Art that is not found is not looked for again until you press Rescan. Switch games need your own cover.
+
+If you move a ROM to another folder, its play time, cover and title follow it, as long as one scan sees both the old file gone and the new one there, the file name and size are unchanged, and no other game could be the same one. They do not follow if the launcher scans while both copies exist (say you copy the file, switch to the launcher, then delete the original), or if the new copy is found while the old folder cannot be read.
 
 ## Controller
 

@@ -6,10 +6,11 @@ mod launch;
 mod library;
 mod model;
 mod mods;
+mod tray;
 
 use model::{Library, Look, Settings};
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 pub type AppState = Mutex<library::Store>;
 
@@ -20,17 +21,17 @@ fn get_library(state: State<AppState>) -> Library {
 
 #[tauri::command(async)]
 fn rescan(state: State<AppState>) -> Result<Library, String> {
-    let mut store = state.lock().unwrap();
-    store.rescan()?;
-    Ok(store.library())
+    library::rescan(&state)
 }
 
 #[tauri::command(async)]
 fn save_settings(state: State<AppState>, settings: Settings) -> Result<Library, String> {
-    let mut store = state.lock().unwrap();
-    store.settings = settings;
-    store.rescan()?;
-    Ok(store.library())
+    {
+        let mut store = state.lock().unwrap();
+        store.settings = settings;
+        store.save()?;
+    }
+    library::rescan(&state)
 }
 
 // Async: creating a window from a synchronous command deadlocks on Windows.
@@ -80,8 +81,8 @@ fn open_mods(app: AppHandle, id: String) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn fetch_covers(app: AppHandle) {
-    art::fetch_missing(app)
+fn fetch_covers(app: AppHandle, retry: bool) {
+    art::fetch_missing(app, retry)
 }
 
 #[tauri::command(async)]
@@ -98,29 +99,44 @@ fn reset_cover(app: AppHandle, id: String) -> Result<Library, String> {
 
 fn main() {
     tauri::Builder::default()
+        // First, so that a second copy leaves before it does anything else.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show(app)))
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             app.manage(Mutex::new(library::Store::load(data_dir)));
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if !matches!(event, WindowEvent::Destroyed) {
-                return;
+        .on_window_event(|window, event| match (window.label(), event) {
+            ("themes", WindowEvent::Destroyed) => {
+                let _ = window.app_handle().emit_to("main", "themes-closed", ());
             }
-            match window.label() {
-                "themes" => {
-                    let _ = window.app_handle().emit_to("main", "themes-closed", ());
+            // During a game, closing only hides the launcher.
+            ("main", WindowEvent::CloseRequested { api, .. }) => {
+                if tray::on_close(launch::is_running()) == tray::OnClose::Hide {
+                    api.prevent_close();
+                    tray::hide(window.app_handle());
                 }
-                // Closing the launcher also closes the themes window.
-                "main" => window.app_handle().exit(0),
-                _ => {}
             }
+            // Closing the launcher also closes the themes window.
+            ("main", WindowEvent::Destroyed) => window.app_handle().exit(0),
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_library, rescan, save_settings, rename_game, launch_game, fetch_covers, set_cover, reset_cover,
             open_themes, close_themes, save_look, open_mods
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running the launcher");
+        .build(tauri::generate_context!())
+        .expect("error while running the launcher")
+        .run(|app, event| {
+            // However the launcher quits (Cmd+Q included), keep the time played so far.
+            if let RunEvent::Exit = event {
+                launch::save_session(app);
+            }
+            // A click on the Dock icon.
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Reopen { .. } = event {
+                tray::show(app);
+            }
+        });
 }

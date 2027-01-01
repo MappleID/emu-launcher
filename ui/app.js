@@ -29,12 +29,15 @@
   let appliedNumber = 0;
 
   // Runs a command that returns a Library; a slow older reply never replaces a newer one.
+  // What such a reply changed (a scan's finds, say) is fetched afresh instead.
   async function libraryCommand(name, args) {
     const number = ++requestNumber;
     const library = await invoke(name, args);
     if (number > appliedNumber) {
       appliedNumber = number;
       apply(library);
+    } else if (name !== 'get_library') {
+      await libraryCommand('get_library').catch(e => toast(String(e)));
     }
     return library;
   }
@@ -49,19 +52,22 @@
   }
 
   const knownIds = () => new Set(games.map(g => g.id));
-  const fetchCovers = () => invoke('fetch_covers').catch(e => toast(`Could not fetch covers: ${e}`));
+  // `retry` also asks again for art that was not found before.
+  const fetchCovers = (retry = false) => invoke('fetch_covers', { retry }).catch(e => toast(`Could not fetch covers: ${e}`));
 
   let scanning = null;
   let coversWanted = false;
-  function rescan({ covers = false } = {}) {
+  let retryWanted = false;
+  function rescan({ covers = false, retry = false } = {}) {
     // A request made while a scan is in flight still gets its covers fetched.
     coversWanted ||= covers;
+    retryWanted ||= retry;
     if (scanning) return scanning;
     const before = knownIds();
     $('rescan').classList.add('busy');
     scanning = libraryCommand('rescan')
       .then(library => {
-        if (coversWanted || library.games.some(g => !before.has(g.id))) fetchCovers();
+        if (coversWanted || library.games.some(g => !before.has(g.id))) fetchCovers(retryWanted);
       })
       .catch(e => {
         if (!loaded) { loadError = String(e); render(); }
@@ -70,6 +76,7 @@
       .finally(() => {
         scanning = null;
         coversWanted = false;
+        retryWanted = false;
         $('rescan').classList.remove('busy');
         // The empty state depends on whether a scan is running.
         if (!games.length) render();
@@ -468,8 +475,8 @@
 
   $('rename-form').addEventListener('submit', async event => {
     event.preventDefault();
+    // An empty title restores the one from the file name.
     const title = $('rename-input').value.trim();
-    if (!title) { $('rename-error').textContent = 'Enter a title.'; return; }
     try {
       await libraryCommand('rename_game', { id: renameId, title });
       renameDialog.close();
@@ -599,7 +606,7 @@
   });
   search.addEventListener('input', searchChanged);
   $('search-clear').addEventListener('click', () => { clearSearch(); search.focus(); });
-  $('rescan').addEventListener('click', () => rescan({ covers: true }));
+  $('rescan').addEventListener('click', () => rescan({ covers: true, retry: true }));
   $('open-settings').addEventListener('click', openSettings);
   $('empty-action').addEventListener('click', () => emptyAction?.());
 
@@ -718,7 +725,8 @@
   async function listen() {
     await backend.event.listen('game-exited', ({ payload }) => {
       running.delete(payload.id);
-      if (payload.error) toast(payload.error);
+      // Kept until dismissed: it may have just brought the window back from the tray.
+      if (payload.error) toast(payload.error, { keep: true });
       render();
       refreshSoon();
     });
